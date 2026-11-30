@@ -13,8 +13,17 @@ from typing import Optional
 
 from sqlmodel import Session, select
 
-from app.extract import NewOrder, PaymentEntry, PurchaseEntry
-from app.models import Customer, Order, Payment, Product, Purchase
+from app import calculations as calc
+from app.extract import ExpenseEntry, NewOrder, PaymentEntry, PurchaseEntry
+from app.models import (
+    Customer,
+    Expense,
+    Ingredient,
+    Order,
+    Payment,
+    Product,
+    Purchase,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -184,17 +193,72 @@ def mark_delivered(session: Session, order_id: int) -> bool:
     return True
 
 
+def _match_ingredient(session: Session, name: Optional[str]) -> Optional[Ingredient]:
+    """Best token-overlap match for a spoken item name among the ingredients."""
+    return _best_match(name, session.exec(select(Ingredient)).all())
+
+
 def save_purchase(session: Session, purchase: PurchaseEntry) -> str:
-    # Purchase has no unit column, so fold the unit into the item name.
-    item = (purchase.item or "Item").strip() or "Item"
-    if purchase.unit:
-        item = f"{item} ({purchase.unit})"
+    """Record a raw-material purchase and keep the ingredient's cost in sync.
+
+    Match the spoken item to an existing ingredient by name; convert the
+    bought quantity into that ingredient's own unit (Python, e.g. 500 g ->
+    0.5 kg) and refresh its latest unit cost. With no match, create a new
+    ingredient under "Other". All one transaction.
+    """
+    name = (purchase.item or "Item").strip() or "Item"
+    said_qty = float(purchase.quantity or 0.0)
+    said_unit = (purchase.unit or "").strip() or None
+    cost = purchase.cost or 0.0
+
+    match = _match_ingredient(session, name)
+    if match:
+        # Bring the bought quantity into the ingredient's own unit.
+        qty = calc.convert_quantity(said_qty, said_unit, match.unit) if said_qty else 0.0
+        if qty > 0:
+            match.latest_unit_cost = round(cost / qty, 2)
+            session.add(match)
+        ingredient = match
+        store_qty, store_unit = qty, match.unit
+    else:
+        unit = said_unit or "unit"
+        latest = round(cost / said_qty, 2) if said_qty > 0 else cost
+        ingredient = Ingredient(
+            name=name, unit=unit, category="other", latest_unit_cost=latest
+        )
+        session.add(ingredient)
+        session.flush()  # assign an id without ending the transaction
+        store_qty, store_unit = said_qty, unit
+
     session.add(
         Purchase(
-            item=item,
-            quantity=int(purchase.quantity or 1),
-            amount=purchase.cost or 0.0,
+            item=ingredient.name,
+            ingredient_id=ingredient.id,
+            quantity=store_qty,
+            unit=store_unit,
+            amount=cost,
         )
     )
     session.commit()
-    return f"Purchase saved — {item}, ₹{purchase.cost:,.0f}"
+
+    qty_label = f"{calc.fmt_qty(store_qty)} {store_unit}" if store_unit else calc.fmt_qty(store_qty)
+    return f"Purchase saved — {ingredient.name}, {qty_label}, ₹{cost:,.0f}"
+
+
+_CATEGORY_LABELS = {"labor": "Labour", "delivery": "Delivery", "other": "Other"}
+
+
+def save_expense(session: Session, expense: ExpenseEntry) -> str:
+    """Record a running business cost (labour / delivery / other)."""
+    category = expense.category if expense.category in _CATEGORY_LABELS else "other"
+    session.add(
+        Expense(
+            amount=expense.amount or 0.0,
+            category=category,
+            mode=expense.mode or "cash",
+            note=(expense.note or "").strip() or None,
+        )
+    )
+    session.commit()
+    label = _CATEGORY_LABELS[category]
+    return f"Expense saved — {label}, ₹{(expense.amount or 0):,.0f}"

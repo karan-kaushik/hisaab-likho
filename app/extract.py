@@ -52,6 +52,26 @@ def _norm_mode(value: Optional[str]) -> Optional[str]:
     return s
 
 
+def _norm_category(value: Optional[str]) -> str:
+    """Normalise a spoken expense category to one of labor | delivery | other."""
+    if not value:
+        return "other"
+    s = str(value).strip().lower()
+    # Labour: helpers, workers, wages ("mazdoori", "majuri", "pagaar").
+    if any(w in s for w in (
+        "labor", "labour", "helper", "worker", "mazdoor", "mazdoori",
+        "majuri", "majoor", "pagaar", "pagar", "kaamgaar", "kaarigar", "staff", "wage",
+    )):
+        return "labor"
+    # Delivery: couriers, transport, petrol, auto/van hire.
+    if any(w in s for w in (
+        "delivery", "deliver", "courier", "transport", "petrol", "diesel",
+        "auto", "van", "tempo", "bhada", "bhaada", "gaadi", "shipping",
+    )):
+        return "delivery"
+    return "other"
+
+
 class NewOrder(BaseModel):
     """A customer ordering one product (hampers, boxes, etc.)."""
 
@@ -126,7 +146,32 @@ class PurchaseEntry(BaseModel):
         return _coerce_float(v)
 
 
-Entry = Union[NewOrder, PaymentEntry, PurchaseEntry]
+class ExpenseEntry(BaseModel):
+    """A running business cost — labour, delivery, or other (not raw material)."""
+
+    intent: Literal["expense"] = "expense"
+    amount: float = 0.0
+    category: Literal["labor", "delivery", "other"] = "other"
+    mode: Optional[str] = None
+    note: Optional[str] = None
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _amt(cls, v):
+        return _coerce_float(v) or 0.0
+
+    @field_validator("mode")
+    @classmethod
+    def _mode(cls, v):
+        return _norm_mode(v)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _cat(cls, v):
+        return _norm_category(v)
+
+
+Entry = Union[NewOrder, PaymentEntry, PurchaseEntry, ExpenseEntry]
 
 
 # ---------------------------------------------------------------------------
@@ -247,9 +292,11 @@ def _slice_json(text: str) -> Optional[str]:
 def _build_entry(data: dict) -> Entry:
     """Validate a parsed dict into the right intent model (inferring if needed)."""
     intent = str(data.get("intent", "")).strip().lower()
-    if intent not in ("order", "payment", "purchase"):
+    if intent not in ("order", "payment", "purchase", "expense"):
         # Infer from the fields the model did fill in.
-        if data.get("item") is not None or data.get("cost") is not None:
+        if data.get("category") is not None:
+            intent = "expense"
+        elif data.get("item") is not None or data.get("cost") is not None:
             intent = "purchase"
         elif data.get("product") is not None or data.get("quantity") is not None:
             intent = "order"
@@ -263,6 +310,8 @@ def _build_entry(data: dict) -> Entry:
         return entry
     if intent == "purchase":
         return PurchaseEntry(**data)
+    if intent == "expense":
+        return ExpenseEntry(**data)
     return PaymentEntry(**data)
 
 
@@ -300,6 +349,13 @@ Pick exactly one "intent":
 
 3) "purchase" — stock/raw material bought for the business. Fields:
    item (string), quantity (number), unit (string, e.g. kg, dozen, packet), cost (number, total spent).
+
+4) "expense" — a running business cost that is NOT raw material: paying a helper,
+   delivery/courier/petrol, or other overheads. Fields:
+   amount (number), category (one of: labor, delivery, other),
+   mode (one of: cash, upi, bank, card), note (string, short description, optional).
+   category = "labor" for helpers/workers/wages, "delivery" for courier/transport/petrol,
+   "other" for anything else. If several costs are said in one note, extract only the FIRST.
 
 Rules:
 - Use numbers for amounts and quantities. No currency symbols, no commas.

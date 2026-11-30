@@ -1,0 +1,13 @@
+{
+  "id": "expense",
+  "label": "Sample kharcha",
+  "language": "hi-IN",
+  "transcript": "Helper ko paanch sau rupaye diya cash mein",
+  "extracted": {
+    "intent": "expense",
+    "amount": 500,
+    "category": "labor",
+    "mode": "cash",
+    "note": "Helper"
+  }
+}

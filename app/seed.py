@@ -11,7 +11,17 @@ from datetime import datetime, time, timedelta, timezone
 
 from sqlmodel import Session, select
 
-from app.models import Customer, EntryLog, Order, Payment, Product, Purchase
+from app.models import (
+    Customer,
+    EntryLog,
+    Expense,
+    Ingredient,
+    Order,
+    Payment,
+    Product,
+    Purchase,
+    Recipe,
+)
 
 
 def _day(offset: int) -> datetime:
@@ -38,6 +48,44 @@ def seed_if_empty(session: Session) -> None:
     diwali = Product(name="Diwali Delight Hamper", price=1500.0)
     dryfruit = Product(name="Festive Dry Fruits Box", price=900.0)
     session.add_all([diwali, dryfruit])
+    session.commit()
+
+    # --- Ingredients (Kaccha Maal), 8 across 4 categories ---------------
+    # latest_unit_cost is per the ingredient's own unit; recipe + purchase
+    # quantities below are all in these units.
+    kaju = Ingredient(name="Kaju", unit="kg", category="dry_fruits", latest_unit_cost=900.0)
+    badam = Ingredient(name="Badam", unit="kg", category="dry_fruits", latest_unit_cost=800.0)
+    dark_choc = Ingredient(name="Dark Chocolate", unit="kg", category="chocolates", latest_unit_cost=600.0)
+    choc_bar = Ingredient(name="Chocolate Bar", unit="piece", category="chocolates", latest_unit_cost=40.0)
+    cookies = Ingredient(name="Cookies", unit="packet", category="baked", latest_unit_cost=120.0)
+    dry_cake = Ingredient(name="Dry Cake", unit="piece", category="baked", latest_unit_cost=150.0)
+    gift_box = Ingredient(name="Gift Box", unit="piece", category="packaging", latest_unit_cost=50.0)
+    ribbon = Ingredient(name="Ribbon", unit="meter", category="packaging", latest_unit_cost=10.0)
+    session.add_all(
+        [kaju, badam, dark_choc, choc_bar, cookies, dry_cake, gift_box, ribbon]
+    )
+    session.commit()
+
+    # --- Recipes (per single hamper, in each ingredient's unit) ----------
+    # Diwali Delight uses all 8 ingredients; the Dry Fruits Box is simpler.
+    session.add_all(
+        [
+            # Diwali Delight Hamper
+            Recipe(product_id=diwali.id, ingredient_id=kaju.id, quantity=0.2),
+            Recipe(product_id=diwali.id, ingredient_id=badam.id, quantity=0.2),
+            Recipe(product_id=diwali.id, ingredient_id=dark_choc.id, quantity=0.15),
+            Recipe(product_id=diwali.id, ingredient_id=choc_bar.id, quantity=2),
+            Recipe(product_id=diwali.id, ingredient_id=cookies.id, quantity=1),
+            Recipe(product_id=diwali.id, ingredient_id=dry_cake.id, quantity=1),
+            Recipe(product_id=diwali.id, ingredient_id=gift_box.id, quantity=1),
+            Recipe(product_id=diwali.id, ingredient_id=ribbon.id, quantity=1),
+            # Festive Dry Fruits Box
+            Recipe(product_id=dryfruit.id, ingredient_id=kaju.id, quantity=0.3),
+            Recipe(product_id=dryfruit.id, ingredient_id=badam.id, quantity=0.2),
+            Recipe(product_id=dryfruit.id, ingredient_id=gift_box.id, quantity=1),
+            Recipe(product_id=dryfruit.id, ingredient_id=ribbon.id, quantity=1),
+        ]
+    )
     session.commit()
 
     # --- Orders ----------------------------------------------------------
@@ -108,12 +156,50 @@ def seed_if_empty(session: Session) -> None:
         ]
     )
 
-    # --- Purchases (money out, stock & supplies) ------------------------
+    # --- Purchases (money out, raw material / Kaccha Maal) --------------
+    # Each buys one ingredient; quantities sit a little above what the seeded
+    # orders use (see recipes above), so the Kaccha Maal screen shows real
+    # bought/used/left — a few deliberately over-bought (>15% left) to flag.
     session.add_all(
         [
-            Purchase(item="Dry fruits stock", quantity=1, amount=3000.0),
-            Purchase(item="Gift boxes & wrapping", quantity=1, amount=1200.0),
-            Purchase(item="Ribbons", quantity=1, amount=400.0, created_at=_day(-3)),
+            Purchase(item=kaju.name, ingredient_id=kaju.id,
+                     quantity=5, unit="kg", amount=4500.0),
+            Purchase(item=badam.name, ingredient_id=badam.id,
+                     quantity=4, unit="kg", amount=3200.0, created_at=_day(-3)),
+            Purchase(item=dark_choc.name, ingredient_id=dark_choc.id,
+                     quantity=1.5, unit="kg", amount=900.0),  # over-bought (~30% left)
+            Purchase(item=choc_bar.name, ingredient_id=choc_bar.id,
+                     quantity=15, unit="piece", amount=600.0, created_at=_day(-7)),
+            Purchase(item=cookies.name, ingredient_id=cookies.id,
+                     quantity=10, unit="packet", amount=1200.0, created_at=_day(-5)),  # ~30% left
+            Purchase(item=dry_cake.name, ingredient_id=dry_cake.id,
+                     quantity=8, unit="piece", amount=1200.0, created_at=_day(-10)),
+            Purchase(item=gift_box.name, ingredient_id=gift_box.id,
+                     quantity=20, unit="piece", amount=1000.0, created_at=_day(-2)),
+            Purchase(item=ribbon.name, ingredient_id=ribbon.id,
+                     quantity=25, unit="meter", amount=250.0, created_at=_day(-9)),  # ~28% left
+        ]
+    )
+
+    # --- Expenses (labour + delivery, spread across the season) ----------
+    # Backdated so the Hisaab report's week / month / season windows each show a
+    # different total. Labour = helpers paid; delivery = courier / petrol.
+    session.add_all(
+        [
+            Expense(amount=500.0, category="labor", mode="cash",
+                    note="Helper", created_at=_day(-1)),
+            Expense(amount=500.0, category="labor", mode="cash",
+                    note="Helper", created_at=_day(-6)),
+            Expense(amount=800.0, category="labor", mode="upi",
+                    note="Packing help", created_at=_day(-18)),
+            Expense(amount=600.0, category="labor", mode="cash",
+                    note="Helper", created_at=_day(-40)),
+            Expense(amount=200.0, category="delivery", mode="cash",
+                    note="Courier", created_at=_day(-2)),
+            Expense(amount=300.0, category="delivery", mode="upi",
+                    note="Petrol", created_at=_day(-9)),
+            Expense(amount=250.0, category="delivery", mode="cash",
+                    note="Tempo bhada", created_at=_day(-45)),
         ]
     )
 

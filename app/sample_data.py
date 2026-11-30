@@ -19,7 +19,7 @@ from app.extract import Entry
 SAMPLES_DIR = Path(__file__).parent / "samples"
 
 # Display order for the buttons on the home screen.
-SAMPLE_IDS = ["order", "purchase", "payment", "marathi"]
+SAMPLE_IDS = ["order", "purchase", "payment", "expense", "marathi"]
 
 
 def _load(sample_id: str) -> Optional[dict]:

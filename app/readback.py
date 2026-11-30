@@ -23,6 +23,14 @@ _MODE_WORDS = {
     "en-IN": {"cash": "cash", "upi": "GPay", "bank": "bank", "card": "card"},
 }
 
+# Spoken words for an expense category, per language (used when the entry has no
+# free-text note to read instead).
+_CATEGORY_WORDS = {
+    "hi-IN": {"labor": "मज़दूरी", "delivery": "डिलीवरी", "other": "खर्चा"},
+    "mr-IN": {"labor": "मजुरी", "delivery": "डिलिव्हरी", "other": "खर्च"},
+    "en-IN": {"labor": "labour", "delivery": "delivery", "other": "expense"},
+}
+
 
 def _rupee(amount) -> str:
     return f"₹{(amount or 0):,.0f}"
@@ -47,6 +55,8 @@ def spoken_summary(state: dict) -> str:
         return _order(state, lang)
     if intent == "payment":
         return _payment(state, lang)
+    if intent == "expense":
+        return _expense(state, lang)
     return _purchase(state, lang)
 
 
@@ -107,6 +117,23 @@ def _payment(state: dict, lang: str) -> str:
     if received:
         return _tidy(f"Received {amount} {mode} from {who}. Correct?")
     return _tidy(f"Paid {amount} {mode} to {who}. Correct?")
+
+
+def _expense(state: dict, lang: str) -> str:
+    amount = _rupee(state.get("amount"))
+    mode = _mode_word(lang, state.get("mode"))
+    category = state.get("category") or "other"
+    note = (state.get("note") or "").strip()
+    # Read the free-text note when there is one, else the category word.
+    subject = note or _CATEGORY_WORDS.get(lang, _CATEGORY_WORDS["hi-IN"]).get(
+        category, _CATEGORY_WORDS["hi-IN"]["other"]
+    )
+
+    if lang == "hi-IN":
+        return _tidy(f"{subject} के लिए {amount} {mode} दिया, सही है?")
+    if lang == "mr-IN":
+        return _tidy(f"{subject} साठी {amount} {mode} दिले, बरोबर आहे का?")
+    return _tidy(f"Paid {amount} {mode} for {subject}. Correct?")
 
 
 def _purchase(state: dict, lang: str) -> str:

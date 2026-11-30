@@ -97,6 +97,7 @@ _NAV_ITEMS = [
     ("receipt_long", "Orders", "/orders"),
     ("pending_actions", "Pending", "/pending"),
     ("account_balance_wallet", "Payments", "/payments"),
+    ("insights", "Hisaab", "/hisaab"),
 ]
 
 
@@ -779,7 +780,13 @@ async def listen():
 # ---------------------------------------------------------------------------
 
 _MODE_OPTIONS = {"cash": "Cash", "upi": "UPI", "bank": "Bank transfer", "card": "Card"}
-_INTENT_TITLE = {"order": "Naya order", "payment": "Payment", "purchase": "Kharidari"}
+_CATEGORY_OPTIONS = {"labor": "Labour", "delivery": "Delivery", "other": "Other"}
+_INTENT_TITLE = {
+    "order": "Naya order",
+    "payment": "Payment",
+    "purchase": "Kharidari",
+    "expense": "Kharcha",
+}
 
 
 def _log_attempts(
@@ -831,6 +838,14 @@ def _state_from_entry(entry) -> dict:
             "direction": entry.direction or "in",
             "mode": entry.mode or "cash",
         }
+    if isinstance(entry, extract.ExpenseEntry):
+        return {
+            "intent": "expense",
+            "amount": entry.amount or 0,
+            "category": entry.category or "other",
+            "mode": entry.mode or "cash",
+            "note": entry.note or "",
+        }
     return {
         "intent": "purchase",
         "item": entry.item or "",
@@ -863,6 +878,13 @@ def _entry_from_state(state: dict):
             amount=float(state["amount"] or 0),
             direction=state["direction"],
             mode=state["mode"] or None,
+        )
+    if intent == "expense":
+        return extract.ExpenseEntry(
+            amount=float(state["amount"] or 0),
+            category=state["category"] or "other",
+            mode=state["mode"] or None,
+            note=state["note"] or None,
         )
     return extract.PurchaseEntry(
         item=state["item"] or None,
@@ -1049,6 +1071,8 @@ async def confirm(t: str = "", sample: str = "", lang: str = ""):
                     _order_fields(state, editing)
                 elif state["intent"] == "payment":
                     _payment_fields(state, editing)
+                elif state["intent"] == "expense":
+                    _expense_fields(state, editing)
                 else:
                     _purchase_fields(state, editing)
 
@@ -1112,6 +1136,8 @@ async def confirm(t: str = "", sample: str = "", lang: str = ""):
                         msg = save_entry.save_order(session, final)
                     elif state["intent"] == "payment":
                         msg = save_entry.save_payment(session, final)
+                    elif state["intent"] == "expense":
+                        msg = save_entry.save_expense(session, final)
                     else:
                         msg = save_entry.save_purchase(session, final)
             except Exception as exc:  # noqa: BLE001 - show the problem, don't crash
@@ -1166,6 +1192,20 @@ def _payment_fields(state: dict, editing: bool) -> None:
     _view_row("Amount", rupee(state["amount"]))
     _view_row("Direction", "Mila (in)" if state["direction"] == "in" else "Diya (out)")
     _view_row("Mode", _MODE_OPTIONS.get(state["mode"], "—"))
+
+
+def _expense_fields(state: dict, editing: bool) -> None:
+    if editing:
+        ui.number("Amount (₹)", min=0).bind_value(state, "amount").props("outlined dense").classes("w-full")
+        ui.select(_CATEGORY_OPTIONS, label="Category").bind_value(state, "category").props("outlined dense").classes("w-full")
+        ui.select(_MODE_OPTIONS, label="Mode").bind_value(state, "mode").props("outlined dense").classes("w-full")
+        ui.input("Note").bind_value(state, "note").props("outlined dense").classes("w-full")
+        return
+    _view_row("Amount", rupee(state["amount"]))
+    _view_row("Category", _CATEGORY_OPTIONS.get(state["category"], "Other"))
+    _view_row("Mode", _MODE_OPTIONS.get(state["mode"], "—"))
+    if state["note"]:
+        _view_row("Note", state["note"])
 
 
 def _purchase_fields(state: dict, editing: bool) -> None:
@@ -1432,6 +1472,452 @@ def payments_page():
                 _customer_balance_card(entry)
 
     bottom_nav("/payments")
+
+
+# ---------------------------------------------------------------------------
+# Hisaab screen (season report): the money picture for a period.
+#
+# Every number — profit, the cost breakdown, collected vs pending, money
+# received by mode — is computed in Python (calc.season_report). This screen
+# only draws bars whose widths (`pct`) were already worked out there.
+# ---------------------------------------------------------------------------
+
+# Display labels for the breakdown bars. "material" reads as "Kaccha Maal" and
+# links to its own detail screen (built in the next step).
+_BREAKDOWN_LABELS = {
+    "revenue": "Revenue",
+    "material": "Kaccha Maal",
+    "labor": "Labour",
+    "delivery": "Delivery",
+    "other": "Other",
+}
+_MODE_BAR_LABELS = {"cash": "Cash", "upi": "UPI", "bank": "Bank transfer"}
+
+
+def _period_chip(text: str, active: bool, path: str) -> None:
+    bg = theme.STEEL if active else theme.CARD_BG
+    fg = "#FFFFFF" if active else theme.TEXT_MAIN
+    border = "none" if active else f"1px solid {theme.BORDER}"
+    ui.label(text).style(
+        f"background:{bg}; color:{fg}; border:{border}; border-radius:999px;"
+        "padding:9px 18px; font-size:15px; font-weight:700; cursor:pointer;"
+        "white-space:nowrap"
+    ).on("click", lambda p=path: ui.navigate.to(p))
+
+
+def _bar_track(pct: float, color: str) -> None:
+    """A rounded track with a single coloured fill sized to `pct` (0–100)."""
+    with ui.element("div").style(
+        f"width:100%; height:12px; background:{theme.STEEL_TINT};"
+        "border-radius:999px; overflow:hidden"
+    ):
+        ui.element("div").style(
+            f"width:{max(pct, 0):.1f}%; height:100%; background:{color};"
+            "border-radius:999px"
+        )
+
+
+def _breakdown_row(bar: dict, on_click=None) -> None:
+    """One labelled bar in the cost breakdown (revenue / material / …)."""
+    label = _BREAKDOWN_LABELS.get(bar["key"], bar["key"].title())
+    color = theme.REPORT_COLORS.get(bar["key"], theme.TEXT_SECONDARY)
+    clickable = on_click is not None
+
+    col = ui.column().classes("w-full").style(
+        "gap:7px;" + ("cursor:pointer" if clickable else "")
+    )
+    if clickable:
+        col.on("click", on_click)
+    with col:
+        with ui.row().classes("w-full items-center justify-between no-wrap").style("gap:8px"):
+            with ui.row().classes("items-center no-wrap").style("gap:6px"):
+                ui.label(label).style(
+                    f"color:{theme.TEXT_MAIN}; font-size:15px; font-weight:600"
+                )
+                if clickable:
+                    ui.icon("chevron_right").style(
+                        f"color:{theme.TEXT_SECONDARY}; font-size:18px"
+                    )
+            ui.label(rupee(bar["amount"])).style(
+                f"color:{theme.TEXT_MAIN}; font-size:15px; font-weight:700"
+            )
+        _bar_track(bar["pct"], color)
+
+
+def _report_card():
+    """A plain white report section card; returns the card context manager."""
+    return ui.card().classes("w-full").style(
+        f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
+        f"box-shadow:{CARD_SHADOW}; border:none; padding:20px; gap:16px"
+    )
+
+
+def _section_title(text: str) -> None:
+    ui.label(text).style(
+        f"color:{theme.TEXT_MAIN}; font-size:17px; font-weight:700"
+    )
+
+
+@ui.page("/hisaab")
+def hisaab_page(p: str = "season"):
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+
+    if p not in calc.PERIODS:
+        p = "season"
+
+    with get_session() as session:
+        report = calc.season_report(session, p)
+        best_hamper = calc.most_profitable_hamper(session)
+
+    profit = report["profit"]
+    profit_positive = profit >= 0
+
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 120px 20px; gap:18px"
+    ):
+        _page_header("Hisaab")
+
+        # Period selector: this week / this month / season (last 60 days).
+        with ui.row().classes("w-full items-center").style("gap:10px; flex-wrap:wrap"):
+            _period_chip("Is hafte", p == "week", "/hisaab?p=week")
+            _period_chip("Is mahine", p == "month", "/hisaab?p=month")
+            _period_chip("Season", p == "season", "/hisaab?p=season")
+
+        # --- Steel profit card -------------------------------------------
+        with ui.card().classes("w-full").style(
+            f"background:{theme.STEEL}; border-radius:{theme.RADIUS_CARD};"
+            "box-shadow:0 10px 24px rgba(16, 25, 40, 0.18); border:none;"
+            "padding:22px; gap:10px"
+        ):
+            with ui.row().classes("w-full items-center justify-between no-wrap"):
+                ui.label("Munafa").style(
+                    "color:rgba(255,255,255,0.75); font-size:16px; font-weight:600"
+                )
+                # Profit margin pill (% of revenue).
+                pill_bg = "rgba(255,255,255,0.16)"
+                ui.label(f"{report['profit_pct']:.0f}% margin").style(
+                    f"background:{pill_bg}; color:#FFFFFF; border-radius:999px;"
+                    "padding:5px 12px; font-size:13px; font-weight:700"
+                )
+            sign = "" if profit_positive else "−"
+            ui.label(f"{sign}{rupee(abs(profit))}").style(
+                "color:#FFFFFF; font-size:40px; font-weight:700; line-height:1"
+            )
+            ui.label(
+                f"{report['period_label']} · Revenue {rupee(report['revenue'])} "
+                f"− Kharch {rupee(report['costs'])}"
+            ).style("color:rgba(255,255,255,0.75); font-size:14px; font-weight:500")
+
+        # --- Most profitable hamper (unit price − recipe cost) -----------
+        if best_hamper:
+            with _report_card():
+                with ui.row().classes("w-full items-center justify-between no-wrap"):
+                    _section_title("Sabse zyada munafa")
+                    ui.label(f"{best_hamper['margin_pct']:.0f}% margin").style(
+                        f"background:{theme.TEAL_TINT}; color:{theme.TEAL};"
+                        "border-radius:999px; padding:5px 12px; font-size:13px;"
+                        "font-weight:700; white-space:nowrap"
+                    )
+                ui.label(best_hamper["product"]).style(
+                    f"color:{theme.TEXT_MAIN}; font-size:18px; font-weight:700"
+                )
+                ui.label(f"{rupee(best_hamper['profit'])} / hamper").style(
+                    f"color:{theme.TEAL}; font-size:28px; font-weight:700; line-height:1"
+                )
+                ui.label(
+                    f"Price {rupee(best_hamper['price'])} − Lagat "
+                    f"{rupee(best_hamper['cost'])}"
+                ).style(f"color:{theme.TEXT_SECONDARY}; font-size:14px")
+
+        # --- Breakdown bars ----------------------------------------------
+        with _report_card():
+            _section_title("Breakdown")
+            with ui.column().classes("w-full").style("gap:16px"):
+                for bar in report["breakdown"]:
+                    if bar["key"] == "material":
+                        # Kaccha Maal opens its own raw-material detail screen.
+                        _breakdown_row(
+                            bar,
+                            on_click=lambda: ui.navigate.to(f"/kacha-maal?p={p}"),
+                        )
+                    else:
+                        _breakdown_row(bar)
+
+        # --- Collected vs pending ----------------------------------------
+        with _report_card():
+            _section_title("Paise aaye vs baaki")
+            # Two-segment line split by collected / pending.
+            with ui.element("div").style(
+                f"width:100%; height:14px; background:{theme.STEEL_TINT};"
+                "border-radius:999px; overflow:hidden; display:flex"
+            ):
+                ui.element("div").style(
+                    f"width:{report['collected_pct']:.1f}%; height:100%;"
+                    f"background:{theme.TEAL}"
+                )
+                ui.element("div").style(
+                    f"width:{report['pending_pct']:.1f}%; height:100%;"
+                    f"background:{theme.ORANGE}"
+                )
+            with ui.row().classes("w-full items-center justify-between no-wrap"):
+                _legend_item(theme.TEAL, "Mila", report["collected"])
+                _legend_item(theme.ORANGE, "Baaki", report["pending"], align_right=True)
+
+        # --- Money received, by mode -------------------------------------
+        with _report_card():
+            _section_title("Paise kaise aaye")
+            if report["received_total"] <= 0:
+                ui.label("Is period mein koi paisa nahi aaya.").style(
+                    f"color:{theme.TEXT_SECONDARY}; font-size:15px"
+                )
+            else:
+                # Stacked bar: cash / upi / bank.
+                with ui.element("div").style(
+                    f"width:100%; height:14px; background:{theme.STEEL_TINT};"
+                    "border-radius:999px; overflow:hidden; display:flex"
+                ):
+                    for mode in report["received_modes"]:
+                        color = theme.MODE_COLORS.get(mode["key"], theme.TEXT_SECONDARY)
+                        ui.element("div").style(
+                            f"width:{mode['pct']:.1f}%; height:100%; background:{color}"
+                        )
+                with ui.column().classes("w-full").style("gap:8px"):
+                    for mode in report["received_modes"]:
+                        color = theme.MODE_COLORS.get(mode["key"], theme.TEXT_SECONDARY)
+                        with ui.row().classes(
+                            "w-full items-center justify-between no-wrap"
+                        ):
+                            _legend_item(
+                                color, _MODE_BAR_LABELS.get(mode["key"], mode["key"]),
+                                mode["amount"],
+                            )
+
+    bottom_nav("/hisaab")
+
+
+def _legend_item(color: str, label: str, amount: float, align_right: bool = False) -> None:
+    """A coloured dot + label + rupee amount, for the report legends."""
+    justify = "flex-end" if align_right else "flex-start"
+    with ui.row().classes("items-center no-wrap").style(
+        f"gap:8px; justify-content:{justify}"
+    ):
+        ui.element("div").style(
+            f"width:10px; height:10px; border-radius:50%; background:{color}; flex:none"
+        )
+        ui.label(label).style(f"color:{theme.TEXT_SECONDARY}; font-size:14px")
+        ui.label(rupee(amount)).style(
+            f"color:{theme.TEXT_MAIN}; font-size:15px; font-weight:700"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Kaccha Maal (raw material) screen: opened from the Kaccha Maal line on the
+# season report. Two tabs — "Is season" (bought / used / left per ingredient)
+# and "Agla season" (a growth-based shopping list). Every number comes from
+# calc.kacha_maal_report / calc.shopping_list; this screen only draws them.
+# ---------------------------------------------------------------------------
+
+_GROWTH_OPTIONS = [("+10%", 1.1), ("+20%", 1.2), ("+30%", 1.3)]
+
+
+def _back_header(title: str, back_path: str) -> None:
+    """Screen title with a round back button to `back_path`."""
+    with ui.row().classes("w-full items-center no-wrap").style("gap:12px"):
+        ui.button(icon="arrow_back").props("round flat").style(
+            f"color:{theme.TEXT_MAIN}; border:1px solid {theme.BORDER};"
+            f"background:{theme.CARD_BG}; width:44px; height:44px"
+        ).on("click", lambda: ui.navigate.to(back_path))
+        ui.label(title).style(
+            f"color:{theme.TEXT_MAIN}; font-size:26px; font-weight:700"
+        )
+
+
+def _ingredient_stat(label: str, value: str, color: str) -> None:
+    with ui.column().classes("gap-0").style("flex:1; min-width:0"):
+        ui.label(label).style(f"color:{theme.TEXT_SECONDARY}; font-size:12px")
+        ui.label(value).style(f"color:{color}; font-size:15px; font-weight:700")
+
+
+def _ingredient_row(row: dict) -> None:
+    """One ingredient: bought / used / left, with a leftover progress bar.
+
+    Over-bought items (more than 15% left) are flagged in orange.
+    """
+    over = row["over"]
+    accent = theme.ORANGE if over else theme.TEAL
+    unit = row["unit"]
+    with ui.column().classes("w-full").style(
+        f"gap:10px; padding:14px 0; border-bottom:1px solid {theme.BORDER}"
+    ):
+        with ui.row().classes("w-full items-center justify-between no-wrap").style("gap:8px"):
+            with ui.row().classes("items-center no-wrap").style("gap:8px; min-width:0"):
+                ui.label(row["name"]).style(
+                    f"color:{theme.TEXT_MAIN}; font-size:16px; font-weight:700"
+                )
+                if over:
+                    _pill("Zyada bacha", theme.ORANGE_TINT, theme.ORANGE)
+            ui.label(f"₹{row['latest_cost']:,.0f}/{unit}").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:13px; white-space:nowrap"
+            )
+        with ui.row().classes("w-full items-center no-wrap").style("gap:10px"):
+            _ingredient_stat("Khareeda", f"{calc.fmt_qty(row['bought'])} {unit}", theme.TEXT_MAIN)
+            _ingredient_stat("Istemaal", f"{calc.fmt_qty(row['used'])} {unit}", theme.TEXT_MAIN)
+            _ingredient_stat("Bacha", f"{calc.fmt_qty(row['left'])} {unit}", accent)
+        # Progress bar shows the leftover share; orange when over-bought.
+        _bar_track(row["left_pct"], accent)
+
+
+def _this_season_panel(report: dict) -> None:
+    # Total material spend.
+    with _report_card():
+        ui.label("Kul Kaccha Maal kharch").style(
+            f"color:{theme.TEXT_SECONDARY}; font-size:15px; font-weight:500"
+        )
+        ui.label(rupee(report["total_spend"])).style(
+            f"color:{theme.ORANGE}; font-size:32px; font-weight:700; line-height:1"
+        )
+        ui.label(report["period_label"]).style(
+            f"color:{theme.TEXT_SECONDARY}; font-size:14px"
+        )
+
+    # Spend by category.
+    with _report_card():
+        _section_title("Category ke hisaab se")
+        if not report["categories"]:
+            ui.label("Is period mein koi kharch nahi.").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:15px"
+            )
+        for cat in report["categories"]:
+            color = theme.INGREDIENT_COLORS.get(cat["key"], theme.TEXT_SECONDARY)
+            with ui.column().classes("w-full").style("gap:7px"):
+                with ui.row().classes("w-full items-center justify-between no-wrap"):
+                    ui.label(cat["label"]).style(
+                        f"color:{theme.TEXT_MAIN}; font-size:15px; font-weight:600"
+                    )
+                    ui.label(rupee(cat["amount"])).style(
+                        f"color:{theme.TEXT_MAIN}; font-size:15px; font-weight:700"
+                    )
+                _bar_track(cat["pct"], color)
+
+    # Per-ingredient bought / used / left.
+    with _report_card():
+        _section_title("Har cheez ka hisaab")
+        for row in report["rows"]:
+            _ingredient_row(row)
+
+
+def _shopping_row(item: dict) -> None:
+    unit = item["unit"]
+    enough = item["needed"] <= 0
+    with ui.row().classes("w-full items-center justify-between no-wrap").style(
+        f"padding:12px 0; border-bottom:1px solid {theme.BORDER}; gap:12px"
+    ):
+        with ui.column().classes("gap-0").style("min-width:0"):
+            ui.label(item["name"]).style(
+                f"color:{theme.TEXT_MAIN}; font-size:16px; font-weight:600"
+            )
+            if enough:
+                ui.label("Kaafi hai").style(
+                    f"color:{theme.TEXT_SECONDARY}; font-size:13px"
+                )
+            else:
+                ui.label(
+                    f"{calc.fmt_qty(item['needed'])} {unit} × ₹{item['latest_cost']:,.0f}"
+                ).style(f"color:{theme.TEXT_SECONDARY}; font-size:13px")
+        ui.label(rupee(item["est_cost"])).style(
+            f"color:{theme.TEXT_MAIN if not enough else theme.TEXT_SECONDARY};"
+            "font-size:16px; font-weight:700; white-space:nowrap"
+        )
+
+
+def _next_season_panel(rows: list) -> None:
+    state = {"growth": 1.2}
+
+    @ui.refreshable
+    def body() -> None:
+        # Growth selector.
+        with ui.row().classes("w-full items-center").style("gap:10px; flex-wrap:wrap"):
+            ui.label("Kitna zyada?").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:14px; font-weight:600"
+            )
+            for label, mult in _GROWTH_OPTIONS:
+                active = abs(state["growth"] - mult) < 1e-9
+
+                def choose(m=mult):
+                    state["growth"] = m
+                    body.refresh()
+
+                _growth_chip(label, active, choose)
+
+        plan = calc.shopping_list(rows, state["growth"])
+        pct = int(round((state["growth"] - 1) * 100))
+        with _report_card():
+            _section_title(f"Shopping list · {pct}% zyada")
+            for item in plan["items"]:
+                _shopping_row(item)
+            with ui.row().classes("w-full items-center justify-between no-wrap").style(
+                "padding-top:14px"
+            ):
+                ui.label("Kul").style(
+                    f"color:{theme.TEXT_MAIN}; font-size:17px; font-weight:700"
+                )
+                ui.label(rupee(plan["total"])).style(
+                    f"color:{theme.ORANGE}; font-size:22px; font-weight:700"
+                )
+
+    body()
+
+
+def _growth_chip(text: str, active: bool, on_click) -> None:
+    bg = theme.TEAL if active else theme.CARD_BG
+    fg = "#FFFFFF" if active else theme.TEXT_MAIN
+    border = "none" if active else f"1px solid {theme.BORDER}"
+    ui.label(text).style(
+        f"background:{bg}; color:{fg}; border:{border}; border-radius:999px;"
+        "padding:9px 18px; font-size:15px; font-weight:700; cursor:pointer;"
+        "white-space:nowrap"
+    ).on("click", on_click)
+
+
+@ui.page("/kacha-maal")
+def kacha_maal_page(p: str = "season"):
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+
+    if p not in calc.PERIODS:
+        p = "season"
+
+    with get_session() as session:
+        report = calc.kacha_maal_report(session, p)
+
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 120px 20px; gap:18px"
+    ):
+        _back_header("Kaccha Maal", f"/hisaab?p={p}")
+
+        with ui.tabs().props("dense no-caps").classes("w-full").style(
+            f"color:{theme.TEXT_SECONDARY}"
+        ) as tabs:
+            tab_this = ui.tab("Is season")
+            tab_next = ui.tab("Agla season")
+        with ui.tab_panels(tabs, value=tab_this).classes("w-full").style(
+            "background:transparent; box-shadow:none"
+        ):
+            with ui.tab_panel(tab_this).style("padding:0"):
+                with ui.column().classes("w-full").style("gap:18px"):
+                    _this_season_panel(report)
+            with ui.tab_panel(tab_next).style("padding:0"):
+                with ui.column().classes("w-full").style("gap:18px"):
+                    _next_season_panel(report["rows"])
+
+    bottom_nav("/hisaab")
 
 
 # ---------------------------------------------------------------------------
