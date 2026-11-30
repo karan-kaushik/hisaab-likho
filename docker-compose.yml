@@ -1,0 +1,31 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      # Points at the db service below. Written directly here so the app
+      # runs with no env file and no manual setup.
+      DATABASE_URL: postgresql+psycopg://hisaab:hisaab@db:5432/hisaab
+      # Optional upgrade. Defaults to empty when unset so the app still runs.
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hisaab
+      POSTGRES_PASSWORD: hisaab
+      POSTGRES_DB: hisaab
+    volumes:
+      - hisaab_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hisaab -d hisaab"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  hisaab_db:

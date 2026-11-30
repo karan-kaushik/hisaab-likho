@@ -1,0 +1,5 @@
+nicegui>=2.0
+sqlmodel>=0.0.21
+psycopg[binary]>=3.1
+requests>=2.31  # optional Sarvam STT upgrade (server path only)
+openai>=1.40    # field extraction via Sarvam's OpenAI-compatible API (key only)
