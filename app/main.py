@@ -2,7 +2,6 @@
 
 import json
 import os
-from datetime import datetime
 from string import Template
 
 from fastapi import File, UploadFile
@@ -11,6 +10,7 @@ from fastapi.responses import JSONResponse
 from nicegui import app, run, ui
 
 from app import calculations as calc
+from app import clock
 from app import extract
 from app import language
 from app import readback
@@ -42,7 +42,7 @@ def rupee(amount: float) -> str:
 
 
 def today_line() -> str:
-    now = datetime.now()
+    now = clock.now_ist()
     return f"{_WEEKDAYS[now.weekday()]}, {now.day} {now.strftime('%b')}"
 
 
@@ -66,7 +66,7 @@ def entry_row(item: dict) -> None:
     fg = theme.TEAL if is_in else theme.ORANGE
     amount_color = theme.TEAL if is_in else theme.TEXT_MAIN
     sign = "+" if is_in else "−"
-    subtitle = f"{item['subtitle']} · {item['when'].strftime('%H:%M')}"
+    subtitle = f"{item['subtitle']} · {clock.to_ist(item['when']).strftime('%H:%M')}"
 
     with ui.row().classes("w-full items-center no-wrap").style(
         f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_ROW};"

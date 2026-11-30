@@ -7,10 +7,11 @@ something real to show on first run. Payments, purchases, and entry-log rows
 round out the home screen.
 """
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta
 
 from sqlmodel import Session, select
 
+from app.clock import IST, today_ist
 from app.models import (
     Customer,
     EntryLog,
@@ -25,9 +26,12 @@ from app.models import (
 
 
 def _day(offset: int) -> datetime:
-    """Midnight UTC, `offset` days from today (negative = past)."""
-    today = datetime.now(timezone.utc).date()
-    return datetime.combine(today + timedelta(days=offset), time.min, tzinfo=timezone.utc)
+    """Midnight IST, `offset` days from today in India (negative = past).
+
+    Anchored to the IST calendar so the seeded orders land in the same day
+    buckets the overdue / today / this-week grouping uses."""
+    today = today_ist()
+    return datetime.combine(today + timedelta(days=offset), time.min, tzinfo=IST)
 
 
 def seed_if_empty(session: Session) -> None:

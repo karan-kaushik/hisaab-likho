@@ -8,12 +8,13 @@ oldest unpaid order balance" — runs inside a single transaction.
 
 from __future__ import annotations
 
-from datetime import datetime, time, timezone
+from datetime import datetime, time
 from typing import Optional
 
 from sqlmodel import Session, select
 
 from app import calculations as calc
+from app.clock import IST
 from app.extract import ExpenseEntry, NewOrder, PaymentEntry, PurchaseEntry
 from app.models import (
     Customer,
@@ -124,11 +125,11 @@ def save_order(session: Session, order: NewOrder) -> str:
         }
 
     # Store the resolved delivery date (Python resolved it; the LLM only gave a
-    # phrase) as a timezone-aware UTC datetime at midnight.
+    # phrase) as a timezone-aware IST datetime at midnight.
     delivery_dt = None
     if order.delivery_date is not None:
         delivery_dt = datetime.combine(
-            order.delivery_date, time.min, tzinfo=timezone.utc
+            order.delivery_date, time.min, tzinfo=IST
         )
 
     row = Order(

@@ -4,6 +4,11 @@ services:
     ports:
       - "8080:8080"
     environment:
+      # The app runs on India time: "today", overdue/this-week grouping, report
+      # windows, and every displayed time are all Asia/Kolkata (IST). The Python
+      # logic uses an explicit IST offset, so this just keeps the container OS
+      # and Postgres session on the same clock.
+      TZ: Asia/Kolkata
       # Points at the db service below. Written directly here so the app
       # runs with no env file and no manual setup.
       DATABASE_URL: postgresql+psycopg://hisaab:hisaab@db:5432/hisaab

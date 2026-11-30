@@ -4,11 +4,12 @@ The LLM never does arithmetic — these functions are the single source of truth
 for counts, totals, and balances.
 """
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import timedelta
 from typing import List, Optional
 
 from sqlmodel import Session, select
 
+from app.clock import ist_day_bounds, today_ist
 from app.models import (
     Customer,
     EntryLog,
@@ -111,11 +112,9 @@ def convert_quantity(qty: float, from_unit, to_unit) -> float:
 
 
 def _today_bounds():
-    """Start/end datetimes for 'today' in UTC (matches model default_factory)."""
-    today = datetime.now(timezone.utc).date()
-    start = datetime.combine(today, time.min, tzinfo=timezone.utc)
-    end = datetime.combine(today, time.max, tzinfo=timezone.utc)
-    return start, end
+    """Start/end instants for 'today' in India (IST). Timestamps are stored as
+    UTC, but 'today' is the Indian business day — so this brackets the IST day."""
+    return ist_day_bounds(today_ist())
 
 
 def todays_order_count(session: Session) -> int:
@@ -310,7 +309,7 @@ def pending_groups(session: Session) -> List[dict]:
     Groups: overdue (date passed), today, this week (next 7 days), and baad
     mein (further out / no date). Empty groups are dropped by the caller.
     """
-    today = datetime.now(timezone.utc).date()
+    today = today_ist()
     week_end = today + timedelta(days=7)
 
     rows = [r for r in _order_rows(session) if not r["delivered"]]
@@ -462,11 +461,9 @@ PERIODS = {
 def _period_bounds(period: str):
     """Start/end datetimes (UTC) for a rolling report window including today."""
     days = PERIODS.get(period, PERIODS["season"])["days"]
-    today = datetime.now(timezone.utc).date()
-    start = datetime.combine(
-        today - timedelta(days=days - 1), time.min, tzinfo=timezone.utc
-    )
-    end = datetime.combine(today, time.max, tzinfo=timezone.utc)
+    today = today_ist()
+    start, _ = ist_day_bounds(today - timedelta(days=days - 1))
+    _, end = ist_day_bounds(today)
     return start, end
 
 

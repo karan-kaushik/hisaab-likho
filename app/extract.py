@@ -18,11 +18,12 @@ import calendar
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.clock import today_ist
 from app.stt import sarvam_api_key
 
 SARVAM_BASE_URL = "https://api.sarvam.ai/v1"
@@ -219,7 +220,7 @@ def parse_delivery(phrase: Optional[str], today: Optional[date] = None) -> Optio
     """
     if not phrase:
         return None
-    today = today or datetime.now(timezone.utc).date()
+    today = today or today_ist()
     s = str(phrase).strip().lower()
 
     iso = re.search(r"\d{4}-\d{2}-\d{2}", s)
