@@ -1,0 +1,17 @@
+{
+  "id": "marathi",
+  "label": "Marathi order",
+  "transcript": "Sneha la don Diwali hamper pathva, udya paryant havet, ek hazaar advance cash madhe dila",
+  "extracted": {
+    "intent": "order",
+    "customer": "Sneha Deshmukh",
+    "product": "Diwali Delight Hamper",
+    "quantity": 2,
+    "customizations_add": [],
+    "customizations_remove": [],
+    "unit_price": 1500,
+    "advance": 1000,
+    "payment_mode": "cash",
+    "delivery": "udya"
+  }
+}

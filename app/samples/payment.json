@@ -1,0 +1,12 @@
+{
+  "id": "payment",
+  "label": "Sample payment",
+  "transcript": "Aarav se do hazaar rupaye UPI se mile",
+  "extracted": {
+    "intent": "payment",
+    "customer": "Aarav Patel",
+    "amount": 2000,
+    "direction": "in",
+    "mode": "upi"
+  }
+}
