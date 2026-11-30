@@ -1,8 +1,10 @@
 """hisaab-likho — voice-first bookkeeping. Home, listening, and confirm screens."""
 
+import asyncio
 import json
 import os
 from string import Template
+from typing import Optional
 
 from fastapi import File, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -682,7 +684,16 @@ async def api_transcribe(file: UploadFile = File(...)):
     audio = await file.read()
     suffix = os.path.splitext(file.filename or "")[1] or ".webm"
     try:
-        transcript, lang_code = await run_in_threadpool(stt.transcribe, audio, suffix)
+        # Off the event loop, with a hard 30s cap so the request can't hang.
+        transcript, lang_code = await asyncio.wait_for(
+            run_in_threadpool(stt.transcribe, audio, suffix),
+            timeout=EXTRACT_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError:
+        return JSONResponse(
+            {"error": "Transcribe mein zyada waqt lag gaya. Phir se try karein."},
+            status_code=504,
+        )
     except Exception as exc:  # noqa: BLE001 — surface a short message, never crash
         return JSONResponse({"error": str(exc)}, status_code=502)
     # Normalise to one of our three languages; anything else -> the default, so
@@ -823,7 +834,10 @@ def _state_from_entry(entry) -> dict:
             "customer": entry.customer or "",
             "product": entry.product or "",
             "quantity": entry.quantity or 1,
-            "unit_price": entry.unit_price or 0,
+            # Keep None (not 0) when a figure wasn't said, so Python can tell a
+            # missing price from a real zero and reconcile unit price vs total.
+            "unit_price": entry.unit_price,
+            "total": entry.total,
             "advance": entry.advance or 0,
             "payment_mode": entry.payment_mode or "cash",
             "delivery_date": entry.delivery_date.isoformat() if entry.delivery_date else "",
@@ -863,7 +877,8 @@ def _entry_from_state(state: dict):
             customer=state["customer"] or None,
             product=state["product"] or None,
             quantity=int(state["quantity"] or 1),
-            unit_price=float(state["unit_price"] or 0),
+            unit_price=_num_or_none(state.get("unit_price")),
+            total=_num_or_none(state.get("total")),
             advance=float(state["advance"] or 0),
             payment_mode=state["payment_mode"] or None,
             customizations_add=_split(state["custom_add"]),
@@ -896,6 +911,16 @@ def _entry_from_state(state: dict):
 
 def _split(text: str) -> list:
     return [p.strip() for p in (text or "").split(",") if p.strip()]
+
+
+def _num_or_none(v):
+    """A float from a number field, or None when it's blank/zero — so a missing
+    unit price / total stays missing instead of becoming a real 0."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 else None
 
 
 # Client-side read-aloud. Picks a voice matching the entry's language after the
@@ -981,10 +1006,218 @@ def _sample_buttons() -> None:
             )
 
 
-def _message_page(title: str, message: str, with_samples: bool = True) -> None:
-    with ui.column().classes("w-full max-w-md mx-auto").style(
-        "padding:24px 20px; gap:18px"
-    ):
+# How long the Sarvam extraction may take before we give up and show an error.
+EXTRACT_TIMEOUT_S = 30
+
+
+# ---------------------------------------------------------------------------
+# Voice corrections on the Confirm screen.
+#
+# "Bolkar badlo" captures one spoken reply in the browser (Web Speech API, or
+# Sarvam STT when a key is set), then:
+#   - "haan / sahi hai / ho / yes"  -> save (Python keyword match, no key)
+#   - a bare "nahi"                 -> ask "Kya badalna hai?"
+#   - anything with detail          -> Sarvam returns only the changed fields,
+#                                      Python merges + recomputes, card read back
+# and asks for any still-missing required field, one question at a time.
+# ---------------------------------------------------------------------------
+
+# Pulsing mic for the "Jawab boliye" state (auto-listen blocked by the browser).
+_CONFIRM_CSS = """
+@keyframes hlpulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.14); opacity: 0.7; } }
+.hl-pulse { animation: hlpulse 1.1s ease-in-out infinite; }
+"""
+
+# Speaks an optional question, then captures ONE reply. Resolves a Promise with
+# {transcript} or {error}. Web Speech by default; records + POSTs to Sarvam when
+# Web Speech is absent and a key is set (allowServer).
+_CONFIRM_VOICE_JS = """
+window.hlAskAndListen = function (question, lang, allowServer) {
+  return new Promise(function (resolve) {
+    var finished = false, listenStarted = false;
+    function done(obj) { if (finished) return; finished = true; resolve(obj); }
+    function hasWebSpeech() { return 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window; }
+
+    function webSpeech() {
+      var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      var rec = new SR();
+      rec.lang = lang || 'hi-IN';
+      rec.continuous = false; rec.interimResults = false;
+      var got = '';
+      rec.onresult = function (e) {
+        for (var i = 0; i < e.results.length; i++) {
+          if (e.results[i].isFinal) { got += e.results[i][0].transcript; }
+        }
+      };
+      rec.onerror = function (e) {
+        if (e.error === 'no-speech' || e.error === 'aborted') { return; }
+        done({ error: e.error || 'speech-error' });
+      };
+      rec.onend = function () { done({ transcript: got }); };
+      try { rec.start(); } catch (err) { done({ error: 'start-failed' }); return; }
+      setTimeout(function () { try { rec.stop(); } catch (e) {} }, 15000);
+    }
+
+    function server() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { done({ error: 'no-mic' }); return; }
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+        var chunks = [], mr = new MediaRecorder(stream);
+        mr.ondataavailable = function (e) { if (e.data.size) { chunks.push(e.data); } };
+        mr.onstop = function () {
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          var type = mr.mimeType || 'audio/webm';
+          var ext = type.indexOf('ogg') >= 0 ? '.ogg' : (type.indexOf('mp4') >= 0 ? '.mp4' : '.webm');
+          var fd = new FormData();
+          fd.append('file', new Blob(chunks, { type: type }), 'audio' + ext);
+          fetch('/api/transcribe', { method: 'POST', body: fd })
+            .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+            .then(function (x) { done(x.ok ? { transcript: x.d.transcript || '', language: x.d.language || '' } : { error: x.d.error || 'stt-failed' }); })
+            .catch(function () { done({ error: 'network' }); });
+        };
+        try { mr.start(); } catch (e) { done({ error: 'start-failed' }); return; }
+        setTimeout(function () { try { mr.stop(); } catch (e) {} }, 6000);
+      }).catch(function () { done({ error: 'not-allowed' }); });
+    }
+
+    function startListen() {
+      if (listenStarted) return; listenStarted = true;
+      if (hasWebSpeech()) { webSpeech(); }
+      else if (allowServer) { server(); }
+      else { done({ error: 'no-speech-api' }); }
+    }
+
+    if (question) {
+      try {
+        var synth = window.speechSynthesis;
+        if (synth) {
+          synth.cancel();
+          var u = new SpeechSynthesisUtterance(question);
+          u.lang = lang || 'hi-IN'; u.rate = 0.95;
+          u.onend = function () { setTimeout(startListen, 150); };
+          u.onerror = function () { startListen(); };
+          synth.speak(u);
+          setTimeout(startListen, 7000);   // safety: if onend never fires
+        } else { startListen(); }
+      } catch (e) { startListen(); }
+    } else {
+      startListen();
+    }
+  });
+};
+"""
+
+# Short words that mean "yes" / "no" across Hindi, Marathi and English.
+_YES_WORDS = {
+    "haan", "han", "haa", "ha", "sahi", "theek", "thik", "thigh", "ok", "okay",
+    "yes", "yep", "ho", "hoy", "bilkul", "done", "save", "karo", "karado", "barabar",
+}
+_NO_WORDS = {"nahi", "nahin", "nai", "no", "nope", "galat", "nako", "chuk"}
+
+
+def _classify_reply(text: str) -> str:
+    """Classify a spoken reply: 'yes' | 'no' | 'correction' | 'empty'."""
+    s = (text or "").strip().lower()
+    if not s:
+        return "empty"
+    cleaned = "".join(c if (c.isalnum() or c.isspace()) else " " for c in s)
+    words = cleaned.split()
+    if not words:
+        return "empty"
+    wordset = set(words)
+    has_no = bool(wordset & _NO_WORDS)
+    has_yes = bool(wordset & _YES_WORDS)
+    has_number = any(c.isdigit() for c in cleaned)
+    # A bare negation (no other detail) -> "no" (ask what to change).
+    if has_no and not has_yes and not has_number and len(words) <= 2:
+        return "no"
+    # A short affirmation with no negation / numbers -> "yes".
+    if has_yes and not has_no and not has_number and len(words) <= 3:
+        return "yes"
+    return "correction"
+
+
+def _next_missing_question(state: dict) -> Optional[str]:
+    """The next required field that's still missing, as a spoken question — or
+    None when the entry has everything it needs. One question at a time."""
+    intent = state["intent"]
+    if intent == "order":
+        if not (state.get("customer") or "").strip():
+            return "Kiska order hai?"
+        if int(state.get("quantity") or 0) <= 0:
+            return "Kitne hamper?"
+        amounts = calc.order_amounts(
+            state["quantity"], state.get("unit_price"),
+            state.get("total"), state["advance"],
+        )
+        if amounts["status"] == "conflict":
+            return "Poora total kitne ka hai?"
+        if amounts["status"] == "missing":
+            return "Per hamper kitne ka?"
+        if (state.get("advance") or 0) > 0 and not (state.get("payment_mode") or "").strip():
+            return "Advance kaise aaya, cash ya UPI?"
+    elif intent == "payment":
+        if not (state.get("customer") or "").strip():
+            return "Kiska payment hai?"
+        if (state.get("amount") or 0) <= 0:
+            return "Kitne rupaye?"
+        if not (state.get("mode") or "").strip():
+            return "Paise kaise aaye, cash ya UPI?"
+    elif intent == "expense":
+        if (state.get("amount") or 0) <= 0:
+            return "Kitne rupaye kharch hue?"
+        if not (state.get("mode") or "").strip():
+            return "Kaise diya, cash ya UPI?"
+    else:  # purchase
+        if not (state.get("item") or "").strip():
+            return "Kya khareeda?"
+        if (state.get("cost") or 0) <= 0:
+            return "Kitne ka khareeda?"
+    return None
+
+
+def _apply_correction(state: dict, corr: dict) -> None:
+    """Merge Sarvam's changed-fields dict into `state` (Python), re-validating
+    through the same coercers the extraction uses. Order price/total swap so the
+    one the user just said wins; totals/balance are recomputed when rendered."""
+    base = _entry_from_state(state)
+    merged = base.model_dump(mode="json")
+    for key, value in corr.items():
+        if value is not None:            # null = "no change" (keep required fields)
+            merged[key] = value
+    if state["intent"] == "order":
+        # Whichever price the user just gave wins; clear the other.
+        if corr.get("unit_price") not in (None, ""):
+            merged["total"] = None
+        elif corr.get("total") not in (None, ""):
+            merged["unit_price"] = None
+    new_entry = extract.entry_from_dict(merged)
+    new_state = _state_from_entry(new_entry)
+    new_state["language"] = state.get("language")
+    state.clear()
+    state.update(new_state)
+
+
+async def _ask_and_listen(question: str, lang: str, server_mode: bool) -> dict:
+    """Speak an optional question, then capture one spoken reply in the browser.
+    Returns {'transcript': ...} or {'error': ...}."""
+    try:
+        res = await ui.run_javascript(
+            "return await window.hlAskAndListen("
+            f"{json.dumps(question or '')}, {json.dumps(lang)}, "
+            f"{str(bool(server_mode)).lower()})",
+            timeout=45,
+        )
+    except Exception as exc:  # noqa: BLE001 - never crash the page over the mic
+        return {"error": f"js:{exc}"}
+    return res if isinstance(res, dict) else {"error": "no-result"}
+
+
+def _render_message(
+    container, title: str, message: str, with_samples: bool = True
+) -> None:
+    """Fill `container` with a titled message + optional sample buttons."""
+    container.clear()
+    with container:
         _confirm_header(title)
         with ui.card().classes("w-full").style(
             f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
@@ -1003,54 +1236,107 @@ def _message_page(title: str, message: str, with_samples: bool = True) -> None:
             _sample_buttons()
 
 
-@ui.page("/confirm")
-async def confirm(t: str = "", sample: str = "", lang: str = ""):
-    theme.apply()
-    ui.add_head_html(
-        '<meta name="viewport" '
-        'content="width=device-width, initial-scale=1, maximum-scale=1">'
-    )
-    ui.add_head_html(f"<style>{_LISTEN_CSS}</style>")  # reuse .hl-close
-    ui.add_body_html(f"<script>{_SPEAK_JS}</script>")  # defines window.hlSpeak
+def _render_loading(container, message: str = "Samajh rahe hain…") -> None:
+    """Instant loading state: a spinner + status while extraction runs.
 
-    transcript = (t or "").strip()
-    entry = None
-    entry_lang = language.default_language()
+    No network happens during page build, so the confirm page is served
+    immediately and the Sarvam call runs in the background once connected.
+    """
+    container.clear()
+    with container:
+        _confirm_header("Nayi entry")
+        with ui.column().classes("w-full items-center").style(
+            "gap:16px; padding:56px 0"
+        ):
+            ui.spinner(size="3em").style(f"color:{theme.TEAL}")
+            ui.label(message).style(
+                f"color:{theme.TEXT_MAIN}; font-size:22px; font-weight:700"
+            )
+            ui.label("Sarvam aapki baat samajh raha hai…").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:15px"
+            )
 
-    if sample:
-        entry = sample_data.sample_entry(sample)
-        if entry is None:
-            _message_page("Confirm", "Sample nahi mila.")
-            return
-        transcript = sample_data.sample_transcript(sample) or f"Sample: {sample}"
-        # Each sample carries its own language (the Marathi sample is Marathi).
-        entry_lang = language.normalize(sample_data.sample_language(sample)) or entry_lang
-    elif not extract.key_configured():
-        # Extraction needs the Sarvam key; degrade to samples, never crash.
-        _message_page(
-            "Confirm",
-            "Extraction key not set — Sarvam key ke bina transcript se fields "
-            "nahi nikaal sakte. Niche sample se poora flow dekhein.",
-        )
-        return
-    else:
-        # `lang` is Sarvam's detected language (server STT) or the language the
-        # browser listened in; fall back to the default for anything unknown.
-        entry_lang = language.normalize(lang) or language.default_language()
-        result = await run.io_bound(extract.extract_entry, transcript)
-        _log_attempts(transcript, result, entry_lang)
-        entry = result.entry
-        if entry is None:
-            _message_page("Samajh nahi aaya", result.error or "Phir se boliye.")
-            return
 
+def _render_extract_error(
+    container, box: dict, entry_lang: str, message: str
+) -> None:
+    """Extraction failed or timed out: a clear error, with retry + edit-transcript.
+
+    The transcript lives in `box`, so editing it and retrying re-runs the
+    extraction on the corrected text.
+    """
+    container.clear()
+    edit_state = {"open": False}
+
+    async def _retry() -> None:
+        await _run_extraction(container, box, entry_lang)
+
+    with container:
+        _confirm_header("Samajh nahi aaya")
+
+        with ui.row().classes("w-full items-center no-wrap").style("gap:8px"):
+            ui.icon("hearing").style(f"color:{theme.TEXT_SECONDARY}; font-size:18px")
+            ui.label(box.get("transcript") or "—").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:14px; font-style:italic"
+            )
+
+        with ui.card().classes("w-full").style(
+            f"background:{theme.ORANGE_TINT}; border-radius:{theme.RADIUS_CARD};"
+            "box-shadow:none; border:none; padding:18px"
+        ):
+            with ui.row().classes("w-full items-center no-wrap").style("gap:10px"):
+                ui.icon("error_outline").style(
+                    f"color:{theme.ORANGE}; font-size:22px; flex:none"
+                )
+                ui.label(message).style(
+                    f"color:{theme.TEXT_MAIN}; font-size:16px; font-weight:600"
+                )
+
+        def _toggle() -> None:
+            edit_state["open"] = not edit_state["open"]
+            _edit_area.refresh()
+
+        @ui.refreshable
+        def _edit_area() -> None:
+            if not edit_state["open"]:
+                return
+            ui.label("Transcript theek karein, phir try karein:").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:14px; margin-top:4px"
+            )
+            ui.textarea(value=box.get("transcript") or "").bind_value(
+                box, "transcript"
+            ).props("outlined autogrow").classes("w-full")
+
+        _edit_area()
+
+        with ui.column().classes("w-full").style("gap:12px"):
+            ui.button("Phir se try karein", on_click=_retry).props(
+                "unelevated"
+            ).classes("w-full").style(
+                f"background:{theme.TEAL}; color:#ffffff; height:54px;"
+                f"border-radius:{theme.RADIUS_ROW}; font-weight:700; font-size:18px"
+            )
+            ui.button("Transcript badlein", on_click=_toggle).props(
+                "unelevated"
+            ).classes("w-full").style(
+                f"background:{theme.CARD_BG}; color:{theme.ORANGE}; height:50px;"
+                f"border:1px solid {theme.BORDER}; border-radius:{theme.RADIUS_ROW};"
+                "font-weight:700; font-size:16px"
+            )
+
+
+def _render_confirm(container, entry, transcript: str, entry_lang: str) -> None:
+    """Replace the loading state with the real confirm card + spoken read-back.
+
+    Every rupee shown is recomputed in Python from `state`; the model only gave
+    us the fields. Edits ("Badlo") and save ("Haan, save karo") live here.
+    """
+    container.clear()
     state = _state_from_entry(entry)
     state["language"] = entry_lang  # drives the spoken readback below
     ui_state = {"editing": False}
 
-    with ui.column().classes("w-full max-w-md mx-auto").style(
-        "padding:24px 20px 40px 20px; gap:18px"
-    ):
+    with container:
         _confirm_header(_INTENT_TITLE.get(state["intent"], "Confirm"))
 
         # What the app heard.
@@ -1063,12 +1349,21 @@ async def confirm(t: str = "", sample: str = "", lang: str = ""):
         @ui.refreshable
         def card() -> None:
             editing = ui_state["editing"]
+            # Reconcile unit price vs total in Python (orders only).
+            amounts = (
+                calc.order_amounts(
+                    state["quantity"], state.get("unit_price"),
+                    state.get("total"), state["advance"],
+                )
+                if state["intent"] == "order"
+                else None
+            )
             with ui.card().classes("w-full").style(
                 f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
                 f"box-shadow:{CARD_SHADOW}; border:none; padding:20px; gap:4px"
             ):
                 if state["intent"] == "order":
-                    _order_fields(state, editing)
+                    _order_fields(state, editing, amounts)
                 elif state["intent"] == "payment":
                     _payment_fields(state, editing)
                 elif state["intent"] == "expense":
@@ -1076,9 +1371,10 @@ async def confirm(t: str = "", sample: str = "", lang: str = ""):
                 else:
                     _purchase_fields(state, editing)
 
-            # Totals (orders only) — always recomputed in Python from state.
-            if state["intent"] == "order":
-                _order_totals_card(state)
+            # Money picture (orders only), shown in view mode; a conflict choice
+            # re-runs the reconciliation via card.refresh.
+            if state["intent"] == "order" and not editing:
+                _order_totals_card(state, amounts, card.refresh)
 
         card()
 
@@ -1090,7 +1386,11 @@ async def confirm(t: str = "", sample: str = "", lang: str = ""):
             f"color:{theme.TEAL}; font-weight:600; align-self:flex-start"
         )
 
-        # Actions: Badlo (edit) / Theek hai (done editing) + Haan, save karo.
+        # Voice-correction state (the "Bolkar badlo" loop below drives it).
+        server_mode = stt.server_stt_enabled()
+        vstate = {"mode": "idle", "text": "", "resume_q": ""}
+        voice_ui = {"busy": False}
+
         @ui.refreshable
         def actions() -> None:
             if ui_state["editing"]:
@@ -1109,13 +1409,49 @@ async def confirm(t: str = "", sample: str = "", lang: str = ""):
                     f"border-radius:{theme.RADIUS_ROW}; font-weight:700; font-size:19px;"
                     "box-shadow:0 10px 22px rgba(14, 107, 90, 0.28)"
                 )
-                ui.button("Badlo", on_click=_edit).props("unelevated").classes(
-                    "w-full"
-                ).style(
+                # Primary edit path is now voice.
+                ui.button("🎤 Bolkar badlo", on_click=lambda: _run_voice()).props(
+                    "unelevated"
+                ).classes("w-full").style(
                     f"background:{theme.CARD_BG}; color:{theme.ORANGE}; height:52px;"
-                    f"border:1px solid {theme.BORDER}; border-radius:{theme.RADIUS_ROW};"
+                    f"border:1px solid {theme.ORANGE}; border-radius:{theme.RADIUS_ROW};"
                     "font-weight:700; font-size:17px"
                 )
+                # Text fields kept as a smaller fallback.
+                ui.button("Type karke badlein", on_click=_edit).props("flat").style(
+                    f"color:{theme.TEXT_SECONDARY}; font-weight:600; font-size:14px;"
+                    "align-self:center"
+                )
+
+        @ui.refreshable
+        def voice_status() -> None:
+            mode = vstate["mode"]
+            if mode == "listening":
+                with ui.column().classes("w-full items-center").style(
+                    "gap:8px; padding-top:4px"
+                ):
+                    ui.icon("mic").classes("hl-pulse").style(
+                        f"color:{theme.TEAL}; font-size:44px"
+                    )
+                    ui.label(vstate.get("text") or "Sun rahe hain…").style(
+                        f"color:{theme.TEXT_MAIN}; font-size:16px; font-weight:700;"
+                        "text-align:center"
+                    )
+            elif mode == "blocked":
+                with ui.column().classes("w-full items-center").style(
+                    "gap:8px; padding-top:4px"
+                ):
+                    ui.button(
+                        icon="mic",
+                        on_click=lambda: _run_voice(vstate.get("resume_q") or None),
+                    ).props("round unelevated size=lg").classes("hl-pulse").style(
+                        f"background:{theme.TEAL}; color:#ffffff;"
+                        "width:72px; height:72px"
+                    )
+                    ui.label(vstate.get("text") or "Jawab boliye").style(
+                        f"color:{theme.TEXT_MAIN}; font-size:16px; font-weight:700;"
+                        "text-align:center"
+                    )
 
         def _edit() -> None:
             ui_state["editing"] = True
@@ -1129,6 +1465,28 @@ async def confirm(t: str = "", sample: str = "", lang: str = ""):
             _speak(readback.spoken_summary(state), state["language"])
 
         def _save() -> None:
+            # Orders: reconcile unit price vs total first (Python), and don't
+            # save while it's ambiguous — the balance must be unambiguous.
+            if state["intent"] == "order":
+                amounts = calc.order_amounts(
+                    state["quantity"], state.get("unit_price"),
+                    state.get("total"), state["advance"],
+                )
+                if amounts["status"] == "conflict":
+                    ui.notify(
+                        "Pehle total chunein — Total kaunsa sahi hai?",
+                        type="warning",
+                    )
+                    return
+                if amounts["status"] == "missing":
+                    ui.notify(
+                        "Pehle unit price ya total daalein.", type="warning"
+                    )
+                    card.refresh()  # surface the highlighted price prompt
+                    return
+                # Persist the resolved figures (the DB order carries unit price).
+                state["unit_price"] = amounts["unit_price"]
+                state["total"] = amounts["total"]
             try:
                 final = _entry_from_state(state)
                 with get_session() as session:
@@ -1149,29 +1507,240 @@ async def confirm(t: str = "", sample: str = "", lang: str = ""):
             ui.notify(f"✓ {msg}", type="positive")
             ui.navigate.to("/")
 
-        actions()
+        async def _run_voice(question: Optional[str] = None) -> None:
+            """The 'Bolkar badlo' loop: listen → classify → act, asking for any
+            still-missing required field one at a time. Yes saves; a bare no asks
+            what to change; detail is parsed by Sarvam and merged in Python."""
+            if voice_ui["busy"]:
+                return
+            voice_ui["busy"] = True
+            lang = state["language"]
+            # Start by asking for a missing field (if any), else just listen.
+            pending = question if question is not None else _next_missing_question(state)
+            try:
+                turns = 0
+                while turns < 8:
+                    turns += 1
+                    vstate["mode"] = "listening"
+                    vstate["text"] = pending or "Sun rahe hain…"
+                    voice_status.refresh()
+                    res = await _ask_and_listen(pending or "", lang, server_mode)
+                    vstate["mode"] = "idle"
+                    voice_status.refresh()
 
-    # Speak the summary once the page is live, in the entry's language.
-    await ui.context.client.connected()
+                    err = res.get("error")
+                    reply = (res.get("transcript") or "").strip()
+
+                    if err == "no-speech-api" and not server_mode:
+                        ui.notify(
+                            "Is browser mein awaaz support nahi — 'Type karke badlein'.",
+                            type="warning",
+                        )
+                        return
+                    if (err and not reply) or err in ("start-failed", "not-allowed", "no-mic"):
+                        # Auto-listen blocked / failed -> pulsing manual mic.
+                        vstate["mode"] = "blocked"
+                        vstate["text"] = pending or "Jawab boliye"
+                        vstate["resume_q"] = pending or ""
+                        voice_status.refresh()
+                        return
+                    if not reply:
+                        vstate["mode"] = "blocked"
+                        vstate["text"] = pending or "Phir se boliye"
+                        vstate["resume_q"] = pending or ""
+                        voice_status.refresh()
+                        return
+
+                    kind = _classify_reply(reply)
+                    if kind == "yes":
+                        nxt = _next_missing_question(state)
+                        if nxt:  # can't save yet — ask for the missing field
+                            pending = nxt
+                            continue
+                        _save()
+                        return
+                    if kind == "no":
+                        pending = "Kya badalna hai?"
+                        continue
+
+                    # Correction with detail -> Sarvam returns only changed fields.
+                    if not extract.key_configured():
+                        ui.notify(
+                            "Bol kar badalne ke liye Sarvam key chahiye — "
+                            "'Type karke badlein' istemaal karein.",
+                            type="warning",
+                        )
+                        return
+                    try:
+                        corr = await asyncio.wait_for(
+                            run.io_bound(
+                                extract.extract_correction, reply,
+                                _entry_from_state(state).model_dump(mode="json"),
+                            ),
+                            timeout=EXTRACT_TIMEOUT_S,
+                        )
+                    except asyncio.TimeoutError:
+                        ui.notify("Samajhne mein der ho gayi. Phir se boliye.", type="warning")
+                        return
+                    if not corr:
+                        ui.notify(
+                            "Samajh nahi aaya. Phir se boliye ya 'Type karke badlein'.",
+                            type="warning",
+                        )
+                        continue
+
+                    _apply_correction(state, corr)
+                    card.refresh()
+                    actions.refresh()
+                    _speak(readback.spoken_summary(state), state["language"])
+
+                    # Ask for the next missing field, if any (after the read-back).
+                    nxt = _next_missing_question(state)
+                    if nxt:
+                        await asyncio.sleep(1.8)
+                        pending = nxt
+                        continue
+                    return
+            except Exception as exc:  # noqa: BLE001 - never crash the page
+                ui.notify(f"Voice badalne mein dikkat: {exc}", type="negative")
+            finally:
+                voice_ui["busy"] = False
+                if vstate["mode"] == "listening":
+                    vstate["mode"] = "idle"
+                    voice_status.refresh()
+
+        actions()
+        voice_status()
+
+    # Speak the summary now that the card is on screen (we're already connected).
     _speak(readback.spoken_summary(state), state["language"])
 
 
-def _order_fields(state: dict, editing: bool) -> None:
+async def _run_extraction(container, box: dict, entry_lang: str) -> None:
+    """Run Sarvam extraction off the event loop (30s cap) and render the result.
+
+    Shows the loading state, then the confirm card on success, or a clear error
+    with retry / edit-transcript on failure or timeout.
+    """
+    _render_loading(container)
+    transcript = (box.get("transcript") or "").strip()
+    box["transcript"] = transcript
+    try:
+        result = await asyncio.wait_for(
+            run.io_bound(extract.extract_entry, transcript),
+            timeout=EXTRACT_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError:
+        _render_extract_error(
+            container,
+            box,
+            entry_lang,
+            "Sarvam ne 30 second mein jawab nahi diya. Phir se try karein.",
+        )
+        return
+    except Exception as exc:  # noqa: BLE001 - surface a short message, never crash
+        _render_extract_error(
+            container, box, entry_lang, f"Kuch gadbad ho gayi: {exc}"
+        )
+        return
+
+    _log_attempts(transcript, result, entry_lang)
+    if result.entry is None:
+        _render_extract_error(
+            container,
+            box,
+            entry_lang,
+            result.error or "Samajh nahi aaya. Phir se boliye.",
+        )
+        return
+    _render_confirm(container, result.entry, transcript, entry_lang)
+
+
+@ui.page("/confirm")
+async def confirm(t: str = "", sample: str = "", lang: str = ""):
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+    ui.add_head_html(f"<style>{_LISTEN_CSS}</style>")  # reuse .hl-close
+    ui.add_head_html(f"<style>{_CONFIRM_CSS}</style>")  # .hl-pulse
+    ui.add_body_html(f"<script>{_SPEAK_JS}</script>")  # defines window.hlSpeak
+    ui.add_body_html(f"<script>{_CONFIRM_VOICE_JS}</script>")  # hlAskAndListen
+
+    transcript = (t or "").strip()
+
+    # One container we fill. Built with a loading state right away so the page is
+    # served instantly and the page build never waits on the Sarvam call.
+    container = ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 40px 20px; gap:18px"
+    )
+    _render_loading(container)
+
+    # Everything below runs only after the browser is connected, so the network
+    # work happens in the background over the websocket, not during page build.
+    await ui.context.client.connected()
+
+    default_lang = language.default_language()
+
+    # Sample path: no network — replay a saved extraction through the same flow.
+    if sample:
+        entry = sample_data.sample_entry(sample)
+        if entry is None:
+            _render_message(container, "Confirm", "Sample nahi mila.")
+            return
+        s_transcript = sample_data.sample_transcript(sample) or f"Sample: {sample}"
+        # Each sample carries its own language (the Marathi sample is Marathi).
+        entry_lang = (
+            language.normalize(sample_data.sample_language(sample)) or default_lang
+        )
+        _render_confirm(container, entry, s_transcript, entry_lang)
+        return
+
+    # Live extraction needs the Sarvam key; without it, fall back to samples.
+    if not extract.key_configured():
+        _render_message(
+            container,
+            "Confirm",
+            "Extraction key not set — Sarvam key ke bina transcript se fields "
+            "nahi nikaal sakte. Niche sample se poora flow dekhein.",
+        )
+        return
+
+    # `lang` is Sarvam's detected language (server STT) or the language the
+    # browser listened in; fall back to the default for anything unknown. The
+    # extraction runs in the background (30s cap) and swaps the spinner for the
+    # confirm card — or a clear error — when it returns.
+    entry_lang = language.normalize(lang) or default_lang
+    await _run_extraction(container, {"transcript": transcript}, entry_lang)
+
+
+def _order_fields(state: dict, editing: bool, amounts: dict) -> None:
     if editing:
         ui.input("Customer").bind_value(state, "customer").props("outlined dense").classes("w-full")
         ui.input("Product").bind_value(state, "product").props("outlined dense").classes("w-full")
         ui.number("Quantity", min=1).bind_value(state, "quantity").props("outlined dense").classes("w-full")
-        ui.number("Unit price (₹)", min=0).bind_value(state, "unit_price").props("outlined dense").classes("w-full")
+        # Fill EITHER a per-item price OR a whole-order total — Python reconciles
+        # them. If neither is set, highlight both and ask for one.
+        missing = amounts["status"] == "missing"
+        if missing:
+            ui.label("Unit price ya total — ek zaroor daalein").style(
+                f"color:{theme.ORANGE}; font-size:13px; font-weight:600"
+            )
+        price_props = "outlined dense" + (" color=deep-orange" if missing else "")
+        ui.number("Unit price (₹)", min=0).bind_value(state, "unit_price").props(price_props).classes("w-full")
+        ui.number("Total (₹)", min=0).bind_value(state, "total").props(price_props).classes("w-full")
         ui.number("Advance (₹)", min=0).bind_value(state, "advance").props("outlined dense").classes("w-full")
         ui.select(_MODE_OPTIONS, label="Payment mode").bind_value(state, "payment_mode").props("outlined dense").classes("w-full")
         ui.input("Delivery (YYYY-MM-DD)").bind_value(state, "delivery_date").props("outlined dense").classes("w-full")
         ui.input("Add karein").bind_value(state, "custom_add").props("outlined dense").classes("w-full")
         ui.input("Hatayein").bind_value(state, "custom_remove").props("outlined dense").classes("w-full")
         return
+    # View mode: non-money fields here; the money (unit price / total / baaki,
+    # or the conflict / missing prompt) is shown in the totals card below.
     _view_row("Customer", state["customer"])
     _view_row("Product", state["product"])
     _view_row("Quantity", str(int(state["quantity"] or 0)))
-    _view_row("Unit price", rupee(state["unit_price"]))
     _view_row("Payment mode", _MODE_OPTIONS.get(state["payment_mode"], "—"))
     if state["delivery_date"]:
         _view_row("Delivery", state["delivery_date"])
@@ -1221,15 +1790,86 @@ def _purchase_fields(state: dict, editing: bool) -> None:
     _view_row("Cost", rupee(state["cost"]))
 
 
-def _order_totals_card(state: dict) -> None:
-    t = calc.order_totals(state["quantity"], state["unit_price"], state["advance"])
+def _total_choice(label: str, amount: float, on_click) -> None:
+    """A tappable option in the 'Total kaunsa sahi hai?' conflict card."""
+    with ui.row().classes("w-full items-center justify-between no-wrap").style(
+        f"background:{theme.CARD_BG}; border:1px solid {theme.ORANGE};"
+        f"border-radius:{theme.RADIUS_ROW}; padding:14px 16px; gap:10px; cursor:pointer"
+    ).on("click", on_click):
+        with ui.column().classes("gap-0").style("min-width:0"):
+            ui.label(label).style(f"color:{theme.TEXT_SECONDARY}; font-size:13px")
+            ui.label(rupee(amount)).style(
+                f"color:{theme.TEXT_MAIN}; font-size:20px; font-weight:700"
+            )
+        ui.icon("radio_button_unchecked").style(
+            f"color:{theme.ORANGE}; font-size:22px; flex:none"
+        )
+
+
+def _order_totals_card(state: dict, amounts: dict, on_change) -> None:
+    """The money picture for an order: resolved totals, or a conflict / missing
+    prompt. Every rupee comes from calc.order_amounts (Python)."""
+    status = amounts["status"]
+    qty = amounts["quantity"]
+
+    # Conflict: unit price and total were both said but disagree — user chooses.
+    if status == "conflict":
+        c = amounts["conflict"]
+
+        def _choose(total_value: float) -> None:
+            state["total"] = total_value
+            state["unit_price"] = (total_value / qty) if qty else total_value
+            on_change()
+
+        with ui.card().classes("w-full").style(
+            f"background:{theme.ORANGE_TINT}; border-radius:{theme.RADIUS_CARD};"
+            "box-shadow:none; border:none; padding:18px; gap:12px"
+        ):
+            ui.label("Total kaunsa sahi hai?").style(
+                f"color:{theme.ORANGE}; font-size:18px; font-weight:700"
+            )
+            ui.label("Aapne unit price aur total dono bole, par match nahi ho rahe.").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:14px"
+            )
+            _total_choice(
+                "Bola gaya total", c["from_total"], lambda: _choose(c["from_total"])
+            )
+            _total_choice(
+                f"{rupee(c['unit_price'])} × {qty} hamper",
+                c["from_unit_price"],
+                lambda: _choose(c["from_unit_price"]),
+            )
+        return
+
+    # Missing: neither unit price nor total was said — ask for one.
+    if status == "missing":
+        with ui.card().classes("w-full").style(
+            f"background:{theme.ORANGE_TINT}; border-radius:{theme.RADIUS_CARD};"
+            "box-shadow:none; border:none; padding:18px; gap:8px"
+        ):
+            with ui.row().classes("w-full items-center no-wrap").style("gap:10px"):
+                ui.icon("error_outline").style(
+                    f"color:{theme.ORANGE}; font-size:22px; flex:none"
+                )
+                ui.label("Price ya total batao").style(
+                    f"color:{theme.ORANGE}; font-size:18px; font-weight:700"
+                )
+            ui.label(
+                "Is order ka price abhi tak nahi hai. 'Badlo' dabaakar unit price "
+                "ya total daalein."
+            ).style(f"color:{theme.TEXT_SECONDARY}; font-size:14px")
+        return
+
+    # OK: the resolved money picture.
     with ui.card().classes("w-full").style(
         f"background:{theme.TEAL_TINT}; border-radius:{theme.RADIUS_CARD};"
         "box-shadow:none; border:none; padding:18px; gap:8px"
     ):
-        _totals_row("Total", rupee(t["total"]), theme.TEXT_MAIN)
-        _totals_row("Advance", rupee(t["advance"]), theme.TEAL)
-        _totals_row("Baaki", rupee(t["balance"]), theme.ORANGE, big=True)
+        if amounts["unit_price"] is not None:
+            _totals_row("Unit price", rupee(amounts["unit_price"]), theme.TEXT_MAIN)
+        _totals_row("Total", rupee(amounts["total"] or 0), theme.TEXT_MAIN)
+        _totals_row("Advance", rupee(amounts["advance"]), theme.TEAL)
+        _totals_row("Baaki", rupee(amounts["balance"]), theme.ORANGE, big=True)
 
 
 def _totals_row(label: str, value: str, color: str, big: bool = False) -> None:

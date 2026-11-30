@@ -19,6 +19,9 @@ import requests
 
 SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
 SARVAM_MODEL = "saaras:v4"  # latest; supports mode + auto language detection
+# Hard timeouts (seconds) so a hung conversion or request can never block.
+FFMPEG_TIMEOUT = 30
+SARVAM_TIMEOUT = 30
 
 
 def sarvam_api_key() -> str | None:
@@ -45,9 +48,12 @@ def _to_wav_16k_mono(audio_bytes: bytes, suffix: str) -> bytes:
                 ["ffmpeg", "-y", "-i", in_path, "-ar", "16000", "-ac", "1", out_path],
                 check=True,
                 capture_output=True,
+                timeout=FFMPEG_TIMEOUT,
             )
         except FileNotFoundError as exc:  # ffmpeg missing (e.g. local non-docker run)
             raise RuntimeError("FFmpeg not installed on the server.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Audio conversion timed out.") from exc
         except subprocess.CalledProcessError as exc:
             raise RuntimeError("Could not convert the recorded audio.") from exc
         with open(out_path, "rb") as fh:
@@ -75,7 +81,7 @@ def transcribe(audio_bytes: bytes, suffix: str = ".webm") -> tuple[str, str | No
             "mode": "codemix",          # keep mixed Hindi/English words as spoken
             "language_code": "unknown",  # automatic language detection
         },
-        timeout=60,
+        timeout=SARVAM_TIMEOUT,
     )
     if resp.status_code != 200:
         raise RuntimeError(f"Sarvam STT returned {resp.status_code}.")

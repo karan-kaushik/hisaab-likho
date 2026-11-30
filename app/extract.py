@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -27,7 +28,10 @@ from app.clock import today_ist
 from app.stt import sarvam_api_key
 
 SARVAM_BASE_URL = "https://api.sarvam.ai/v1"
-EXTRACT_MODEL = "sarvam-105b"
+# Extraction model, overridable so a slow run can drop to e.g. sarvam-30b.
+EXTRACT_MODEL = os.environ.get("SARVAM_LLM_MODEL", "sarvam-105b")
+# Hard timeout (seconds) on the Sarvam call, so a slow/hung request can't block.
+EXTRACT_TIMEOUT = 30.0
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +86,11 @@ class NewOrder(BaseModel):
     quantity: int = 1
     customizations_add: list[str] = Field(default_factory=list)
     customizations_remove: list[str] = Field(default_factory=list)
-    unit_price: Optional[float] = None
+    # The model fills whichever the user said — a per-item price OR a whole-order
+    # total — never both, and never computes one from the other. Python
+    # reconciles them (calc.order_amounts).
+    unit_price: Optional[float] = None    # per-item / per-hamper price, if said
+    total: Optional[float] = None         # whole-order amount, if said
     advance: float = 0.0
     payment_mode: Optional[str] = None
     delivery: Optional[str] = None        # raw spoken phrase, e.g. "kal tak"
@@ -98,7 +106,7 @@ class NewOrder(BaseModel):
     def _qty(cls, v):
         return _coerce_int(v, default=1)
 
-    @field_validator("unit_price", "advance", mode="before")
+    @field_validator("unit_price", "total", "advance", mode="before")
     @classmethod
     def _money(cls, v):
         return _coerce_float(v)
@@ -329,60 +337,124 @@ def entry_from_dict(data: dict) -> Entry:
 # The LLM call.
 # ---------------------------------------------------------------------------
 
-_SYSTEM_PROMPT = """You convert a shopkeeper's short spoken note into ONE bookkeeping entry.
-The note is messy, code-mixed Hindi/Marathi/Gujarati/English from speech recognition.
+# Kept short: the json_schema response_format (below) enforces the field shape,
+# so the prompt only carries the rules the schema can't express.
+_SYSTEM_PROMPT = """Turn a shopkeeper's short, code-mixed (Hindi/Marathi/Gujarati/English) spoken note into ONE bookkeeping entry as JSON. Copy only what was said; never do arithmetic.
 
-Return ONLY a single JSON object. No explanation, no markdown fences.
+Pick one "intent":
+- "order": customer, product, quantity, customizations_add[], customizations_remove[], unit_price, total, advance, payment_mode (cash/upi/bank/card), delivery.
+  Put the price in EXACTLY ONE of unit_price (per-item) or total (whole order) — whichever was said — and leave the other null. Never convert between them.
+  delivery: copy the spoken phrase (e.g. "kal tak", "Saturday ko", "25 tareekh"); do NOT resolve it to a date.
+- "payment": customer, amount, direction ("in" if received/mila, "out" if paid/diya), mode (cash/upi/bank/card).
+- "purchase": item, quantity, unit (kg/dozen/packet…), cost (total spent).
+- "expense" (non-stock cost: helper/courier/petrol/overhead): amount, category (labor/delivery/other), mode, note. If several costs, take the FIRST.
 
-Pick exactly one "intent":
+Use null for anything not said. Numbers only (no ₹, no commas)."""
 
-1) "order"  — a customer ordering a product. Fields:
-   customer (string), product (string), quantity (integer),
-   customizations_add (array of strings), customizations_remove (array of strings),
-   unit_price (number, per-item price if mentioned), advance (number, advance paid now),
-   payment_mode (one of: cash, upi, bank, card),
-   delivery (COPY the spoken delivery phrase exactly, e.g. "kal tak", "Saturday ko", "25 tareekh").
 
-2) "payment" — money received or paid. Fields:
-   customer (string), amount (number),
-   direction ("in" if received/mila, "out" if paid/diya),
-   mode (one of: cash, upi, bank, card).
+# ---------------------------------------------------------------------------
+# One combined JSON Schema, derived from the four intent models, so the reply is
+# constrained to our field names. All fields nullable and nothing required, so
+# the SAME schema also fits the correction call (which returns a partial).
+# ---------------------------------------------------------------------------
 
-3) "purchase" — stock/raw material bought for the business. Fields:
-   item (string), quantity (number), unit (string, e.g. kg, dozen, packet), cost (number, total spent).
+def _clean_prop(spec: dict) -> dict:
+    """Trim pydantic noise and collapse Optional anyOf -> a nullable type."""
+    spec = {k: v for k, v in spec.items() if k not in ("default", "title")}
+    if "anyOf" in spec:
+        subs = spec["anyOf"]
+        non_null = [s for s in subs if s.get("type") != "null"]
+        has_null = any(s.get("type") == "null" for s in subs)
+        base = _clean_prop(non_null[0]) if non_null else {}
+        t = base.get("type")
+        if has_null and isinstance(t, str):
+            base["type"] = [t, "null"]
+        return base
+    return spec
 
-4) "expense" — a running business cost that is NOT raw material: paying a helper,
-   delivery/courier/petrol, or other overheads. Fields:
-   amount (number), category (one of: labor, delivery, other),
-   mode (one of: cash, upi, bank, card), note (string, short description, optional).
-   category = "labor" for helpers/workers/wages, "delivery" for courier/transport/petrol,
-   "other" for anything else. If several costs are said in one note, extract only the FIRST.
 
-Rules:
-- Use numbers for amounts and quantities. No currency symbols, no commas.
-- NEVER compute totals, balances, or do any arithmetic. Only copy what was said.
-- For delivery, copy the phrase; do NOT resolve it to a date.
-- Use null for anything not mentioned. Omit no top-level "intent".
-"""
+def _build_response_format() -> dict:
+    props: dict = {}
+    for model in (NewOrder, PaymentEntry, PurchaseEntry, ExpenseEntry):
+        for name, spec in model.model_json_schema().get("properties", {}).items():
+            if name == "intent":
+                continue
+            props.setdefault(name, _clean_prop(spec))
+    props["intent"] = {"type": "string", "enum": ["order", "payment", "purchase", "expense"]}
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "bookkeeping_entry",
+            "schema": {
+                "type": "object",
+                "properties": props,
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+try:
+    _RESPONSE_FORMAT = _build_response_format()
+except Exception:  # noqa: BLE001 - never let a schema quirk block app startup
+    _RESPONSE_FORMAT = {"type": "json_object"}
+
+# Log the actual outgoing request body exactly once, so we can confirm it really
+# carries "reasoning_effort": null (and the response_format / max_tokens).
+_LOGGED_BODY = False
+
+
+def _log_body_once(request) -> None:
+    global _LOGGED_BODY
+    if _LOGGED_BODY:
+        return
+    _LOGGED_BODY = True
+    try:
+        body = request.read().decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - logging must never break the request
+        body = "<unreadable>"
+    print(f"[sarvam] request body: {body}", flush=True)
+
+
+def _sarvam_chat(system_prompt: str, user_content: str, key: str) -> str:
+    """One Sarvam chat call with reasoning OFF, schema-constrained, length-capped.
+
+    reasoning_effort is sent as null via extra_body (the SDK drops top-level None),
+    so sarvam-105b doesn't burn the budget reasoning and time out. Returns the raw
+    message text (may still wrap JSON; the caller slices it).
+    """
+    try:
+        import httpx
+        from openai import OpenAI
+    except ImportError as exc:  # pragma: no cover - only if a dep is missing
+        raise RuntimeError("OpenAI SDK not installed (add 'openai' and rebuild).") from exc
+
+    with httpx.Client(
+        timeout=EXTRACT_TIMEOUT, event_hooks={"request": [_log_body_once]}
+    ) as http_client:
+        client = OpenAI(
+            api_key=key,
+            base_url=SARVAM_BASE_URL,
+            http_client=http_client,
+            max_retries=0,  # keep latency predictable; we retry at a higher level
+        )
+        resp = client.chat.completions.create(
+            model=EXTRACT_MODEL,
+            temperature=0.1,  # low: deterministic extraction, not creativity
+            max_tokens=500,   # JSON is small; no need for a big budget
+            response_format=_RESPONSE_FORMAT,
+            extra_body={"reasoning_effort": None},  # -> "reasoning_effort": null
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        )
+        return resp.choices[0].message.content or ""
 
 
 def _call_llm(transcript: str, key: str) -> str:
-    """One call to sarvam-105b. Returns the raw message text (may wrap JSON)."""
-    try:
-        from openai import OpenAI
-    except ImportError as exc:  # pragma: no cover - only if dep missing
-        raise RuntimeError("OpenAI SDK not installed (add 'openai' and rebuild).") from exc
-
-    client = OpenAI(api_key=key, base_url=SARVAM_BASE_URL)
-    resp = client.chat.completions.create(
-        model=EXTRACT_MODEL,
-        temperature=0.1,  # low: we want deterministic extraction, not creativity
-        messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": transcript},
-        ],
-    )
-    return resp.choices[0].message.content or ""
+    """One extraction call. Returns the raw message text (may wrap JSON)."""
+    return _sarvam_chat(_SYSTEM_PROMPT, transcript, key)
 
 
 # ---------------------------------------------------------------------------
@@ -451,6 +523,68 @@ def extract_entry(transcript: str) -> ExtractResult:
         attempts=attempts,
         error="Samajh nahi aaya. Phir se boliye.",
     )
+
+
+# ---------------------------------------------------------------------------
+# Spoken corrections: a short utterance + the current entry -> only the changed
+# fields. The model edits; Python merges and recomputes every number.
+# ---------------------------------------------------------------------------
+
+_CORRECTION_SYSTEM = """You are editing ONE bookkeeping entry from a spoken correction.
+You are given the CURRENT entry as JSON and a short spoken correction (messy,
+code-mixed Hindi/Marathi/Gujarati/English from speech recognition).
+
+Return ONLY a JSON object containing the fields that CHANGE — leave out every
+field that stays the same. Use the SAME field names as the entry. Use null to
+clear a field.
+
+Rules:
+- NEVER compute totals, balances, or do any arithmetic. Only copy what was said.
+- For an order price: if the user gives a PER-ITEM price use "unit_price"; if a
+  WHOLE-ORDER amount use "total"; set the other to null. Never convert between them.
+- payment_mode / mode is one of: cash, upi, bank, card.
+- Return ONLY the JSON object — no prose, no markdown fences.
+
+Examples (correction -> JSON to return):
+  "nahi, 1500 per hamper"   -> {"unit_price": 1500, "total": null}
+  "kul 9000"                -> {"total": 9000, "unit_price": null}
+  "advance 4000 tha"        -> {"advance": 4000}
+  "Patil kaku ka order hai" -> {"customer": "Patil kaku"}
+  "cash nahi, UPI se"       -> {"payment_mode": "upi"}
+  "teen nahi, paanch hamper"-> {"quantity": 5}
+"""
+
+
+def extract_correction(transcript: str, current: dict) -> Optional[dict]:
+    """Parse a spoken correction into a dict of only the changed fields.
+
+    `current` is the entry as it stands (schema field names). Returns the partial
+    change dict, or None when there's no key, nothing was said, or it didn't parse.
+    Pure (no DB); the caller merges the result in Python.
+    """
+    transcript = (transcript or "").strip()
+    key = sarvam_api_key()
+    if not key or not transcript:
+        return None
+    user = (
+        "CURRENT ENTRY (JSON):\n"
+        + json.dumps(current, ensure_ascii=False)
+        + "\n\nSPOKEN CORRECTION:\n"
+        + transcript
+    )
+    try:
+        raw = _sarvam_chat(_CORRECTION_SYSTEM, user, key)
+    except Exception:  # noqa: BLE001 - the caller degrades gracefully to None
+        return None
+
+    chunk = _slice_json(raw)
+    if not chunk:
+        return None
+    try:
+        data = json.loads(chunk)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 # Canned samples now live as saved transcript + extraction JSON in app/samples/

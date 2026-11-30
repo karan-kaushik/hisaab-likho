@@ -7,7 +7,7 @@ The confirm screen reads a short line back to the shopkeeper so they can say
 - Marathi (mr-IN): Devanagari, e.g. "पाटील जी, 3 hamper, ₹3,600, ₹1,000 GPay मिळाले, ₹2,600 बाकी, बरोबर आहे का?"
 - English (en-IN): Latin, e.g. "Priya, 5 hamper, ₹6,000, ₹2,000 GPay received, ₹4,000 balance. Correct?"
 
-Every rupee here is computed in Python (``calculations.order_totals``) — the
+Every rupee here is computed in Python (``calculations.order_amounts``) — the
 language model never does arithmetic. This module only picks words and phrases.
 """
 
@@ -61,13 +61,16 @@ def spoken_summary(state: dict) -> str:
 
 
 def _order(state: dict, lang: str) -> str:
-    totals = calc.order_totals(state["quantity"], state["unit_price"], state["advance"])
+    totals = calc.order_amounts(
+        state["quantity"], state.get("unit_price"), state.get("total"),
+        state["advance"],
+    )
     qty = int(state["quantity"] or 0)
     product = state.get("product") or "item"
     mode = _mode_word(lang, state.get("payment_mode"))
     has_advance = bool(totals["advance"] and totals["advance"] > 0)
     customer = (state.get("customer") or "").strip()
-    total = _rupee(totals["total"])
+    total = _rupee(totals["total"] or 0)
     advance = _rupee(totals["advance"])
     balance = _rupee(totals["balance"])
 

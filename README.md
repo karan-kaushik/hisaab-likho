@@ -55,6 +55,7 @@ Everything has a default. The app runs with none of these set.
 | Variable | Default | What it unlocks | Where to get it |
 |---|---|---|---|
 | `SARVAM_API_KEY` | _(empty)_ | Optional upgrade: **server speech-to-text with automatic language detection** (Sarvam `saaras:v4`) and **field extraction** from free-spoken transcripts (Sarvam `sarvam-105b`). Without it, voice uses the browser recognizer and the 5 samples drive the flow. | [sarvam.ai](https://www.sarvam.ai) dashboard |
+| `SARVAM_LLM_MODEL` | `sarvam-105b` | The Sarvam model used for field extraction. Set to `sarvam-30b` if extraction is slow. | n/a |
 | `HISAAB_STORAGE_SECRET` | `hisaab-likho-dev-secret` | Signs the per-browser cookie that remembers your chosen default language. Built-in default, so no env file is needed. | n/a |
 | `DATABASE_URL` | set by Compose to the bundled Postgres | PostgreSQL connection string. Compose wires this to the `db` service automatically. | n/a |
 | `TZ` | `Asia/Kolkata` | Container OS + Postgres session clock. The app's date/time logic is India time regardless (see below). | n/a |

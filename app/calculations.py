@@ -200,17 +200,62 @@ def outstanding_balance(session: Session) -> float:
     return total
 
 
-def order_totals(quantity, unit_price, advance) -> dict:
-    """Order value, advance, and balance — computed in Python for the confirm card.
+# Unit price and total may disagree by up to this many rupees and still "match"
+# (guards against float noise, e.g. 9000 vs 1500 × 6).
+_AMOUNT_TOLERANCE = 0.5
 
-    The LLM only extracts quantity / unit_price / advance; every rupee here is
-    arithmetic done in Python, which is the single source of truth for numbers.
+
+def order_amounts(quantity, unit_price, total, advance) -> dict:
+    """Reconcile an order's unit price and total — all arithmetic in Python.
+
+    The model fills whichever the user said (``unit_price`` OR ``total``), never
+    both computed. Here:
+      - only total + quantity  -> unit_price = total / quantity
+      - only unit_price        -> total = unit_price × quantity
+      - both, and they disagree -> ``status="conflict"`` (the user picks the
+        right total on the confirm card)
+      - neither                 -> ``status="missing"`` (ask for a price)
+    Balance is always total − advance.
     """
-    qty = quantity or 0
-    price = unit_price or 0
-    adv = advance or 0
-    total = qty * price
-    return {"total": total, "advance": adv, "balance": total - adv}
+    qty = int(quantity or 0)
+    adv = float(advance or 0)
+    price = float(unit_price) if unit_price not in (None, "") else None
+    tot = float(total) if total not in (None, "") else None
+    has_price = price is not None and price > 0
+    has_total = tot is not None and tot > 0
+
+    status = "ok"
+    conflict = None
+    resolved_price = price if has_price else None
+    resolved_total = tot if has_total else None
+
+    if has_price and has_total:
+        implied = price * qty
+        if qty > 0 and abs(implied - tot) > _AMOUNT_TOLERANCE:
+            # Both were given and they don't match — let the user choose.
+            status = "conflict"
+            conflict = {
+                "unit_price": price,
+                "from_unit_price": implied,  # unit price × quantity
+                "from_total": tot,           # the stated total
+            }
+    elif has_total and not has_price:
+        resolved_price = (tot / qty) if qty > 0 else None
+    elif has_price and not has_total:
+        resolved_total = price * qty
+    else:
+        status = "missing"
+
+    total_val = resolved_total if resolved_total is not None else 0.0
+    return {
+        "quantity": qty,
+        "unit_price": resolved_price,
+        "total": resolved_total,
+        "advance": adv,
+        "balance": total_val - adv,
+        "status": status,
+        "conflict": conflict,
+    }
 
 
 # ---------------------------------------------------------------------------
