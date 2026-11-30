@@ -1,6 +1,7 @@
 {
   "id": "order",
   "label": "Sample order",
+  "language": "hi-IN",
   "transcript": "Priya ko paanch Diwali hamper bhej do, gold wrapping ke saath, kal tak chahiye, do hazaar advance UPI se",
   "extracted": {
     "intent": "order",

@@ -1,6 +1,7 @@
 {
   "id": "payment",
   "label": "Sample payment",
+  "language": "hi-IN",
   "transcript": "Aarav se do hazaar rupaye UPI se mile",
   "extracted": {
     "intent": "payment",

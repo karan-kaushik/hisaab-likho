@@ -53,6 +53,12 @@ def sample_transcript(sample_id: str) -> str:
     return (data or {}).get("transcript", "")
 
 
+def sample_language(sample_id: str) -> Optional[str]:
+    """The language saved on the sample (drives its spoken readback)."""
+    data = _load(sample_id)
+    return (data or {}).get("language")
+
+
 def sample_entry(sample_id: str) -> Optional[Entry]:
     """Build a validated entry from the saved extraction JSON, or None."""
     data = _load(sample_id)

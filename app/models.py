@@ -80,4 +80,5 @@ class EntryLog(SQLModel, table=True):
     transcript: str
     extracted: Optional[dict] = Field(default=None, sa_column=Column(JSON))
     model: Optional[str] = None  # which model produced the extraction
+    language: str = "hi-IN"  # the entry's language (drives the spoken readback)
     created_at: datetime = Field(default_factory=_utcnow)

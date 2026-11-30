@@ -9,6 +9,9 @@ services:
       DATABASE_URL: postgresql+psycopg://hisaab:hisaab@db:5432/hisaab
       # Optional upgrade. Defaults to empty when unset so the app still runs.
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      # Signs the per-browser user-storage cookie (remembers the chosen
+      # language). Has a built-in default, so no env file is needed to run.
+      HISAAB_STORAGE_SECRET: ${HISAAB_STORAGE_SECRET:-hisaab-likho-dev-secret}
     depends_on:
       db:
         condition: service_healthy

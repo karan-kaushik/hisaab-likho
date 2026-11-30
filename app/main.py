@@ -12,12 +12,18 @@ from nicegui import app, run, ui
 
 from app import calculations as calc
 from app import extract
+from app import language
+from app import readback
 from app import sample_data
 from app import save as save_entry
 from app import stt
 from app import theme
 from app.db import get_session, init_db
 from app.models import EntryLog
+
+# Signs the per-browser user-storage cookie. A built-in default keeps the app
+# running with no env file; set HISAAB_STORAGE_SECRET to override in production.
+STORAGE_SECRET = os.environ.get("HISAAB_STORAGE_SECRET", "hisaab-likho-dev-secret")
 
 # Build tables + seed once the server starts (after the db is healthy).
 app.on_startup(init_db)
@@ -210,6 +216,40 @@ def order_card(row: dict) -> None:
             _baaki_label(row["balance"])
 
 
+def _lang_chip(server_mode: bool) -> None:
+    """Small language pill shown next to the mic button on the home screen."""
+    if server_mode:
+        with ui.row().classes("items-center no-wrap").style(
+            f"background:{theme.TEAL_TINT}; color:{theme.TEAL}; border-radius:999px;"
+            "padding:6px 14px; gap:6px"
+        ):
+            ui.icon("translate").style("font-size:16px")
+            ui.label("Auto").style("font-size:14px; font-weight:700")
+            ui.label("· apne aap pehchaanenge").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:12px; font-weight:500"
+            )
+        return
+
+    current = language.next_entry_language()
+    with ui.row().classes("items-center no-wrap").style(
+        f"background:{theme.TEAL_TINT}; color:{theme.TEAL}; border-radius:999px;"
+        "padding:6px 14px; gap:6px; cursor:pointer"
+    ) as chip:
+        ui.icon("translate").style("font-size:16px")
+        chip_lbl = ui.label(language.label_for(current)).style(
+            "font-size:14px; font-weight:700"
+        )
+        ui.icon("swap_horiz").style("font-size:16px")
+
+    def _cycle() -> None:
+        nxt = language.cycle_next(language.next_entry_language())
+        language.set_next_language(nxt)
+        chip_lbl.set_text(language.label_for(nxt))
+        ui.notify(f"Agli entry: {language.label_for(nxt)}", type="info")
+
+    chip.on("click", _cycle)
+
+
 @ui.page("/")
 def home():
     theme.apply()
@@ -217,6 +257,8 @@ def home():
         '<meta name="viewport" '
         'content="width=device-width, initial-scale=1, maximum-scale=1">'
     )
+
+    server_mode = stt.server_stt_enabled()
 
     with get_session() as session:
         orders_today = calc.todays_order_count(session)
@@ -238,10 +280,12 @@ def home():
                     f"color:{theme.TEXT_MAIN}; font-size:30px; font-weight:700;"
                     "line-height:1.15"
                 )
-            ui.button(icon="tune").props("round flat").style(
+            ui.button(
+                icon="settings", on_click=lambda: ui.navigate.to("/settings")
+            ).props("round flat").style(
                 f"color:{theme.TEXT_MAIN}; border:1px solid {theme.BORDER};"
                 f"background:{theme.CARD_BG}; width:44px; height:44px"
-            ).tooltip("Settings — coming soon")
+            ).tooltip("Settings")
 
         # Summary cards: 2x2. Money-in teal, Baaki orange; others dark.
         with ui.grid(columns=2).classes("w-full").style("gap:14px"):
@@ -290,6 +334,12 @@ def home():
                 f"width:88px; height:88px; min-height:88px; background:{theme.TEAL};"
                 "color:#ffffff; box-shadow:0 12px 26px rgba(14, 107, 90, 0.32)"
             ).tooltip("Bolkar entry karein")
+
+            # Language chip, right by the mic. With a Sarvam key STT auto-detects
+            # the language (static "Auto"); otherwise tapping it switches the
+            # language for the NEXT entry only, then it reverts to the default.
+            _lang_chip(server_mode)
+
             ui.label("Tap karke boliye").style(
                 f"color:{theme.TEXT_SECONDARY}; font-size:16px; font-weight:500"
             )
@@ -304,13 +354,6 @@ def home():
 # SARVAM_API_KEY is set we record with MediaRecorder, POST to /api/transcribe,
 # and Sarvam transcribes it. Python never touches the microphone.
 # ---------------------------------------------------------------------------
-
-# Material icon names map 1:1 to Web Speech language codes. Hindi is default.
-_LANGUAGES = [
-    ("hi-IN", "Hindi"),
-    ("mr-IN", "Marathi"),
-    ("en-IN", "English"),
-]
 
 _CLOSE_SVG = (
     '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" '
@@ -416,7 +459,8 @@ _LISTEN_JS = (
   const MAX_SECONDS = 30;
   const MIC_SVG = '__MIC_SVG__';
 
-  let lang = 'hi-IN';
+  let lang = '__ENTRY_LANG__';  // app-wide default (or the next-entry override)
+  let detectedLang = '';        // Sarvam's detected language, server mode only
   let state = 'idle';          // idle | listening | working | done | error
   let lastTranscript = '';     // latest final transcript, for the continue button
   let seconds = 0;
@@ -531,15 +575,6 @@ _LISTEN_JS = (
     }
   }
 
-  function restartRecognition() {
-    if (!recognition) { return; }
-    recognition.onend = null;            // don't finalise on a language swap
-    try { recognition.stop(); } catch (e) {}
-    recognition = null;
-    setFinal(''); setInterim('');
-    startWebSpeech();
-  }
-
   // ---- optional path: record + send to the server (Sarvam) ----
   function stopTracks() {
     if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
@@ -583,7 +618,7 @@ _LISTEN_JS = (
       const resp = await fetch('/api/transcribe', { method: 'POST', body: fd });
       const data = await resp.json();
       if (!resp.ok) { toError(data.error || 'Transcribe nahi ho paaya.'); }
-      else { toDone(data.transcript || ''); }
+      else { detectedLang = data.language || ''; toDone(data.transcript || ''); }
     } catch (err) {
       toError('Server se baat nahi ho paayi.');
     }
@@ -596,12 +631,6 @@ _LISTEN_JS = (
     if (recognition) { try { recognition.stop(); } catch (e) {} }
     else if (mediaRecorder) { try { mediaRecorder.stop(); } catch (e) {} }
   }
-
-  window.hlSetLang = function (code, label) {
-    lang = code;
-    const e = $('.hl-lang-text'); if (e) { e.textContent = label; }
-    if (state === 'listening' && recognition) { restartRecognition(); }
-  };
 
   window.hlAction = function () {
     if (state === 'working') { return; }
@@ -624,7 +653,11 @@ _LISTEN_JS = (
     if (cont) {
       cont.addEventListener('click', function () {
         if (lastTranscript) {
-          window.location.href = '/confirm?t=' + encodeURIComponent(lastTranscript);
+          // Server mode: use Sarvam's detected language; otherwise the language
+          // the browser listened in. The confirm screen reads back in it.
+          const entryLang = SERVER_MODE ? (detectedLang || lang) : lang;
+          window.location.href = '/confirm?t=' + encodeURIComponent(lastTranscript)
+            + '&lang=' + encodeURIComponent(entryLang);
         }
       });
     }
@@ -639,12 +672,6 @@ _LISTEN_JS = (
 ).replace("__MIC_SVG__", _MIC_SVG.replace("'", "\\'"))
 
 
-def _pick_language(code: str, label: str, menu) -> None:
-    """Language menu choice — tell the client to switch recognition language."""
-    menu.close()
-    ui.run_javascript(f'window.hlSetLang && window.hlSetLang("{code}", "{label}")')
-
-
 @app.post("/api/transcribe")
 async def api_transcribe(file: UploadFile = File(...)):
     """Optional server STT. Degrades gracefully: never raises to the client."""
@@ -654,10 +681,13 @@ async def api_transcribe(file: UploadFile = File(...)):
     audio = await file.read()
     suffix = os.path.splitext(file.filename or "")[1] or ".webm"
     try:
-        transcript, language = await run_in_threadpool(stt.transcribe, audio, suffix)
+        transcript, lang_code = await run_in_threadpool(stt.transcribe, audio, suffix)
     except Exception as exc:  # noqa: BLE001 — surface a short message, never crash
         return JSONResponse({"error": str(exc)}, status_code=502)
-    return {"transcript": transcript, "language": language}
+    # Normalise to one of our three languages; anything else -> the default, so
+    # the readback never ends up in a language the UI doesn't speak.
+    norm = language.normalize(lang_code) or language.default_language()
+    return {"transcript": transcript, "language": norm}
 
 
 @ui.page("/listen")
@@ -670,31 +700,26 @@ async def listen():
     ui.add_head_html(f"<style>{_LISTEN_CSS}</style>")
 
     server_mode = stt.server_stt_enabled()
+    # The language this entry listens + reads back in. Server mode auto-detects,
+    # so we only need the default as a fallback; browser mode uses the chosen one
+    # (the Settings default, or the one-time home-chip override).
+    entry_lang = language.next_entry_language()
 
     with ui.column().classes("w-full max-w-md mx-auto hl-wrap").style(
         "padding:20px; gap:22px"
     ):
-        # Top row: close (left), language pill (right).
+        # Top row: close (left), language pill (right). The picker is gone — the
+        # language is set app-wide in Settings; here the pill just shows it.
         with ui.row().classes("w-full items-center justify-between no-wrap"):
             ui.html(_CLOSE_SVG).classes("hl-close").on(
                 "click", lambda: ui.navigate.to("/")
             )
-            if server_mode:
-                # Sarvam auto-detects the language (code-mixed), so no picker.
-                with ui.element("div").classes("hl-pill static"):
+            with ui.element("div").classes("hl-pill static"):
+                if server_mode:
+                    # Sarvam auto-detects the language (code-mixed).
                     ui.label("Auto").classes("hl-lang-text")
-            else:
-                with ui.element("div").classes("hl-pill") as pill:
-                    ui.label("Hindi").classes("hl-lang-text")
-                    ui.icon("expand_more").style("font-size:18px")
-                    menu = ui.menu()
-                    with menu:
-                        for code, label in _LANGUAGES:
-                            ui.menu_item(
-                                label,
-                                lambda c=code, n=label: _pick_language(c, n, menu),
-                            )
-                pill.on("click", menu.open)
+                else:
+                    ui.label(language.label_for(entry_lang)).classes("hl-lang-text")
 
         # Status + timer.
         with ui.column().classes("w-full items-center").style("gap:6px"):
@@ -735,7 +760,9 @@ async def listen():
                 "Aage badhein →</button>"
             ).classes("w-full")
 
-    js = _LISTEN_JS.replace("__SERVER_MODE__", "true" if server_mode else "false")
+    js = _LISTEN_JS.replace(
+        "__SERVER_MODE__", "true" if server_mode else "false"
+    ).replace("__ENTRY_LANG__", entry_lang)
     ui.add_body_html(f"<script>{js}</script>")
 
     # Run once the browser is connected, so the elements and script both exist.
@@ -755,12 +782,17 @@ _MODE_OPTIONS = {"cash": "Cash", "upi": "UPI", "bank": "Bank transfer", "card": 
 _INTENT_TITLE = {"order": "Naya order", "payment": "Payment", "purchase": "Kharidari"}
 
 
-def _log_attempts(transcript: str, result: "extract.ExtractResult") -> None:
+def _log_attempts(
+    transcript: str, result: "extract.ExtractResult", lang: str = "hi-IN"
+) -> None:
     """Record every extraction attempt (incl. retries) in the entry log."""
     with get_session() as session:
         if not result.attempts:
             session.add(
-                EntryLog(transcript=transcript, extracted=None, model=result.model)
+                EntryLog(
+                    transcript=transcript, extracted=None, model=result.model,
+                    language=lang,
+                )
             )
         for attempt in result.attempts:
             extracted = attempt.data or {
@@ -768,7 +800,10 @@ def _log_attempts(transcript: str, result: "extract.ExtractResult") -> None:
                 "raw": (attempt.raw or "")[:1000],
             }
             session.add(
-                EntryLog(transcript=transcript, extracted=extracted, model=result.model)
+                EntryLog(
+                    transcript=transcript, extracted=extracted, model=result.model,
+                    language=lang,
+                )
             )
         session.commit()
 
@@ -841,41 +876,52 @@ def _split(text: str) -> list:
     return [p.strip() for p in (text or "").split(",") if p.strip()]
 
 
-def _spoken_summary(state: dict) -> str:
-    """Short, natural read-aloud line (Hindi). No arithmetic in the model — here."""
-    intent = state["intent"]
-    if intent == "order":
-        t = calc.order_totals(state["quantity"], state["unit_price"], state["advance"])
-        who = f"{state['customer']} ji" if state["customer"] else "Order"
-        parts = [who, f"{int(state['quantity'] or 0)} {state['product'] or 'item'}".strip()]
-        parts.append(f"{int(t['total'])} rupaye")
-        if t["advance"]:
-            mode = _MODE_OPTIONS.get(state["payment_mode"], "")
-            parts.append(f"{int(t['advance'])} rupaye {mode} advance mila")
-        parts.append(f"{int(t['balance'])} rupaye baaki")
-        return ", ".join(p for p in parts if p) + ". Sahi hai?"
-    if intent == "payment":
-        who = state["customer"] or "Customer"
-        mode = _MODE_OPTIONS.get(state["mode"], "")
-        verb = "mila" if state["direction"] == "in" else "diya"
-        return f"{who} se {int(state['amount'] or 0)} rupaye {mode} {verb}. Sahi hai?"
-    unit = state["unit"] or ""
-    return (
-        f"{state['item'] or 'Saamaan'} {int(state['quantity'] or 0)} {unit}, "
-        f"{int(state['cost'] or 0)} rupaye ka kharida. Sahi hai?"
-    ).replace("  ", " ")
+# Client-side read-aloud. Picks a voice matching the entry's language after the
+# browser's `voiceschanged` event; if no Marathi voice is installed, falls back
+# to a Hindi voice. Defined once per confirm page (see confirm()).
+_SPEAK_JS = """
+window.hlSpeak = function (text, lang) {
+  try {
+    const synth = window.speechSynthesis;
+    if (!synth) { return; }
+    let spoken = false;
+    function pick(voices) {
+      let v = voices.find(function (x) { return x.lang === lang; });
+      if (v) { return v; }
+      const base = (lang || '').split('-')[0].toLowerCase();
+      v = voices.find(function (x) { return x.lang && x.lang.toLowerCase().indexOf(base) === 0; });
+      if (v) { return v; }
+      if (base === 'mr') {   // no Marathi voice installed -> fall back to Hindi
+        v = voices.find(function (x) { return x.lang && x.lang.toLowerCase().indexOf('hi') === 0; });
+        if (v) { return v; }
+      }
+      return null;
+    }
+    function go() {
+      if (spoken) { return; }
+      spoken = true;
+      synth.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = lang || 'hi-IN';
+      u.rate = 0.95;
+      const v = pick(synth.getVoices() || []);
+      if (v) { u.voice = v; u.lang = v.lang || u.lang; }
+      else if ((lang || '').indexOf('mr') === 0) { u.lang = 'hi-IN'; }  // marathi -> hindi
+      synth.speak(u);
+    }
+    const voices = synth.getVoices();
+    if (voices && voices.length) { go(); return; }
+    synth.addEventListener('voiceschanged', go, { once: true });
+    setTimeout(go, 400);   // some browsers never fire voiceschanged
+  } catch (e) {}
+};
+"""
 
 
-def _speak(text: str) -> None:
-    """Read the summary aloud via the browser's speech synthesis (no keys)."""
-    payload = json.dumps(text)
+def _speak(text: str, lang: str = "hi-IN") -> None:
+    """Read the summary aloud in the entry's language (browser speech synthesis)."""
     ui.run_javascript(
-        "try {"
-        "  window.speechSynthesis.cancel();"
-        f"  var u = new SpeechSynthesisUtterance({payload});"
-        "  u.lang = 'hi-IN'; u.rate = 0.95;"
-        "  window.speechSynthesis.speak(u);"
-        "} catch (e) {}"
+        f"window.hlSpeak && window.hlSpeak({json.dumps(text)}, {json.dumps(lang)})"
     )
 
 
@@ -936,16 +982,18 @@ def _message_page(title: str, message: str, with_samples: bool = True) -> None:
 
 
 @ui.page("/confirm")
-async def confirm(t: str = "", sample: str = ""):
+async def confirm(t: str = "", sample: str = "", lang: str = ""):
     theme.apply()
     ui.add_head_html(
         '<meta name="viewport" '
         'content="width=device-width, initial-scale=1, maximum-scale=1">'
     )
     ui.add_head_html(f"<style>{_LISTEN_CSS}</style>")  # reuse .hl-close
+    ui.add_body_html(f"<script>{_SPEAK_JS}</script>")  # defines window.hlSpeak
 
     transcript = (t or "").strip()
     entry = None
+    entry_lang = language.default_language()
 
     if sample:
         entry = sample_data.sample_entry(sample)
@@ -953,6 +1001,8 @@ async def confirm(t: str = "", sample: str = ""):
             _message_page("Confirm", "Sample nahi mila.")
             return
         transcript = sample_data.sample_transcript(sample) or f"Sample: {sample}"
+        # Each sample carries its own language (the Marathi sample is Marathi).
+        entry_lang = language.normalize(sample_data.sample_language(sample)) or entry_lang
     elif not extract.key_configured():
         # Extraction needs the Sarvam key; degrade to samples, never crash.
         _message_page(
@@ -962,14 +1012,18 @@ async def confirm(t: str = "", sample: str = ""):
         )
         return
     else:
+        # `lang` is Sarvam's detected language (server STT) or the language the
+        # browser listened in; fall back to the default for anything unknown.
+        entry_lang = language.normalize(lang) or language.default_language()
         result = await run.io_bound(extract.extract_entry, transcript)
-        _log_attempts(transcript, result)
+        _log_attempts(transcript, result, entry_lang)
         entry = result.entry
         if entry is None:
             _message_page("Samajh nahi aaya", result.error or "Phir se boliye.")
             return
 
     state = _state_from_entry(entry)
+    state["language"] = entry_lang  # drives the spoken readback below
     ui_state = {"editing": False}
 
     with ui.column().classes("w-full max-w-md mx-auto").style(
@@ -1007,7 +1061,7 @@ async def confirm(t: str = "", sample: str = ""):
         # Replay the spoken summary on demand.
         ui.button(
             "🔊 Dobara suno",
-            on_click=lambda: _speak(_spoken_summary(state)),
+            on_click=lambda: _speak(readback.spoken_summary(state), state["language"]),
         ).props("flat").style(
             f"color:{theme.TEAL}; font-weight:600; align-self:flex-start"
         )
@@ -1048,7 +1102,7 @@ async def confirm(t: str = "", sample: str = ""):
             ui_state["editing"] = False
             card.refresh()
             actions.refresh()
-            _speak(_spoken_summary(state))
+            _speak(readback.spoken_summary(state), state["language"])
 
         def _save() -> None:
             try:
@@ -1063,14 +1117,17 @@ async def confirm(t: str = "", sample: str = ""):
             except Exception as exc:  # noqa: BLE001 - show the problem, don't crash
                 ui.notify(f"Save nahi hua: {exc}", type="negative")
                 return
+            # The one-time language override (if any) applied to this entry; drop
+            # it so the next entry falls back to the Settings default.
+            language.clear_next_language()
             ui.notify(f"✓ {msg}", type="positive")
             ui.navigate.to("/")
 
         actions()
 
-    # Speak the summary once the page is live.
+    # Speak the summary once the page is live, in the entry's language.
     await ui.context.client.connected()
-    _speak(_spoken_summary(state))
+    _speak(readback.spoken_summary(state), state["language"])
 
 
 def _order_fields(state: dict, editing: bool) -> None:
@@ -1377,5 +1434,70 @@ def payments_page():
     bottom_nav("/payments")
 
 
+# ---------------------------------------------------------------------------
+# Settings screen: the app-wide default language. Remembered per browser in
+# NiceGUI user storage, so it survives reloads with no account and no keys.
+# ---------------------------------------------------------------------------
+
+@ui.page("/settings")
+def settings_page():
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+    ui.add_head_html(f"<style>{_LISTEN_CSS}</style>")  # reuse .hl-close
+
+    server_mode = stt.server_stt_enabled()
+    current = language.default_language()
+
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 40px 20px; gap:18px"
+    ):
+        _confirm_header("Settings")
+
+        ui.label("Bhaasha").style(
+            f"color:{theme.TEXT_MAIN}; font-size:20px; font-weight:700; margin-top:4px"
+        )
+        ui.label(
+            "Default bhaasha chunein. Har nayi entry isi bhaasha mein suni jayegi "
+            "aur summary isi mein padhi jayegi."
+        ).style(f"color:{theme.TEXT_SECONDARY}; font-size:15px")
+
+        def _choose(code: str) -> None:
+            language.set_default_language(code)
+            ui.notify(f"Default bhaasha: {language.label_for(code)}", type="positive")
+
+        with ui.card().classes("w-full").style(
+            f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
+            f"box-shadow:{CARD_SHADOW}; border:none; padding:10px 18px"
+        ):
+            ui.radio(
+                {code: label for code, label in language.LANGUAGES},
+                value=current,
+                on_change=lambda e: _choose(e.value),
+            ).props("color=primary").classes("w-full")
+
+        if server_mode:
+            ui.label(
+                "Sarvam key set hai — bolte waqt bhaasha apne aap pehchaani "
+                "jayegi (Auto). Yeh default sirf fallback ke liye hai."
+            ).style(
+                f"background:{theme.TEAL_TINT}; color:{theme.TEAL}; font-size:14px;"
+                f"border-radius:{theme.RADIUS_ROW}; padding:12px 14px; font-weight:600"
+            )
+        else:
+            ui.label(
+                "Tip: home par mic ke paas wali chip dabaakar sirf agli entry "
+                "ke liye bhaasha badal sakte hain."
+            ).style(f"color:{theme.TEXT_SECONDARY}; font-size:14px")
+
+
 if __name__ in {"__main__", "__mp_main__"}:
-    ui.run(host="0.0.0.0", port=8080, title="hisaab-likho", reload=False)
+    ui.run(
+        host="0.0.0.0",
+        port=8080,
+        title="hisaab-likho",
+        reload=False,
+        storage_secret=STORAGE_SECRET,
+    )
