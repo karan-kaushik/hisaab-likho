@@ -1,0 +1,1381 @@
+"""hisaab-likho — voice-first bookkeeping. Home, listening, and confirm screens."""
+
+import json
+import os
+from datetime import datetime
+from string import Template
+
+from fastapi import File, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+from nicegui import app, run, ui
+
+from app import calculations as calc
+from app import extract
+from app import sample_data
+from app import save as save_entry
+from app import stt
+from app import theme
+from app.db import get_session, init_db
+from app.models import EntryLog
+
+# Build tables + seed once the server starts (after the db is healthy).
+app.on_startup(init_db)
+
+# Romanised Hindi weekday names, to match the mockup's date line.
+_WEEKDAYS = [
+    "Somvaar", "Mangalvaar", "Budhvaar", "Guruvaar",
+    "Shukravaar", "Shanivaar", "Ravivaar",
+]
+
+CARD_SHADOW = "0 1px 3px rgba(16, 25, 40, 0.05)"
+
+
+def rupee(amount: float) -> str:
+    return f"₹{amount:,.0f}"
+
+
+def today_line() -> str:
+    now = datetime.now()
+    return f"{_WEEKDAYS[now.weekday()]}, {now.day} {now.strftime('%b')}"
+
+
+def summary_card(label: str, value: str, value_color: str) -> None:
+    with ui.card().classes("w-full").style(
+        f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
+        f"box-shadow:{CARD_SHADOW}; border:none; padding:18px; gap:10px"
+    ):
+        ui.label(label).style(
+            f"color:{theme.TEXT_SECONDARY}; font-size:15px; font-weight:500"
+        )
+        ui.label(value).style(
+            f"color:{value_color}; font-size:30px; font-weight:700; line-height:1"
+        )
+
+
+def entry_row(item: dict) -> None:
+    is_in = item["direction"] == "in"
+    icon = "south_west" if is_in else "north_east"      # down-left / up-right
+    tint = theme.TEAL_TINT if is_in else theme.ORANGE_TINT
+    fg = theme.TEAL if is_in else theme.ORANGE
+    amount_color = theme.TEAL if is_in else theme.TEXT_MAIN
+    sign = "+" if is_in else "−"
+    subtitle = f"{item['subtitle']} · {item['when'].strftime('%H:%M')}"
+
+    with ui.row().classes("w-full items-center no-wrap").style(
+        f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_ROW};"
+        f"box-shadow:{CARD_SHADOW}; padding:14px 16px; gap:12px"
+    ):
+        with ui.element("div").style(
+            f"width:44px; height:44px; border-radius:50%; background:{tint};"
+            "display:flex; align-items:center; justify-content:center; flex:none"
+        ):
+            ui.icon(icon).style(f"color:{fg}; font-size:22px")
+
+        with ui.column().classes("gap-0").style("flex:1; min-width:0"):
+            ui.label(item["title"]).style(
+                f"color:{theme.TEXT_MAIN}; font-weight:600; font-size:16px"
+            )
+            ui.label(subtitle).style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:13px"
+            )
+
+        ui.label(f"{sign}{rupee(item['amount'])}").style(
+            f"color:{amount_color}; font-weight:700; font-size:16px; flex:none"
+        )
+
+
+# Bottom navigation — shared by every screen. Routing lives here.
+_NAV_ITEMS = [
+    ("home", "Home", "/"),
+    ("receipt_long", "Orders", "/orders"),
+    ("pending_actions", "Pending", "/pending"),
+    ("account_balance_wallet", "Payments", "/payments"),
+]
+
+
+def nav_item(icon: str, label: str, path: str, active: bool = False) -> None:
+    color = theme.TEAL if active else theme.TEXT_SECONDARY
+    with ui.column().classes("items-center").style(
+        "gap:2px; min-width:64px; min-height:44px; justify-content:center;"
+        "cursor:pointer"
+    ).on("click", lambda p=path: ui.navigate.to(p)):
+        ui.icon(icon).style(f"color:{color}; font-size:24px")
+        ui.label(label).style(
+            f"color:{color}; font-size:12px; font-weight:{600 if active else 500}"
+        )
+
+
+def bottom_nav(active_path: str) -> None:
+    """The shared bottom navigation bar. Pass the current page's path."""
+    with ui.footer().style(
+        f"background:{theme.CARD_BG}; border-top:1px solid {theme.BORDER};"
+        "box-shadow:none; padding:6px 0"
+    ):
+        with ui.row().classes(
+            "w-full max-w-md mx-auto justify-around items-center no-wrap"
+        ):
+            for icon, label, path in _NAV_ITEMS:
+                nav_item(icon, label, path, active=(path == active_path))
+
+
+def fmt_date(d) -> str:
+    """'25 Nov' — the date style the mockups use."""
+    return f"{d.day} {d.strftime('%b')}"
+
+
+def _page_header(title: str, action_icon: str = "", action_tip: str = "") -> None:
+    """Big bold screen title, with an optional round icon button on the right."""
+    with ui.row().classes("w-full items-center justify-between no-wrap"):
+        ui.label(title).style(
+            f"color:{theme.TEXT_MAIN}; font-size:30px; font-weight:700; line-height:1.15"
+        )
+        if action_icon:
+            ui.button(icon=action_icon).props("round flat").style(
+                f"color:{theme.TEXT_MAIN}; border:1px solid {theme.BORDER};"
+                f"background:{theme.CARD_BG}; width:44px; height:44px"
+            ).tooltip(action_tip)
+
+
+def _pill(text: str, bg: str, fg: str) -> None:
+    ui.label(text).style(
+        f"background:{bg}; color:{fg}; border-radius:999px; padding:5px 12px;"
+        "font-size:13px; font-weight:700; white-space:nowrap"
+    )
+
+
+def _status_badge(row: dict) -> None:
+    """Order fulfilment badge: Banana hai / Deliver ho gaya / Pura paid."""
+    if not row["delivered"]:
+        _pill("Banana hai", theme.ORANGE_TINT, theme.ORANGE)
+    elif row["balance"] > 0:
+        _pill("Deliver ho gaya", "#EEF0F2", theme.TEXT_SECONDARY)
+    else:
+        _pill("Pura paid", theme.TEAL_TINT, theme.TEAL)
+
+
+def _custom_chip(chip: dict) -> None:
+    add = chip["kind"] == "add"
+    color = theme.TEAL if add else theme.ORANGE
+    sign = "+" if add else "−"
+    ui.label(f"{sign} {chip['text']}").style(
+        f"color:{color}; border:1px solid {color}; border-radius:999px;"
+        "padding:4px 12px; font-size:14px; font-weight:600; white-space:nowrap"
+    )
+
+
+def _baaki_label(balance: float) -> None:
+    if balance > 0:
+        ui.label(f"{rupee(balance)} baaki").style(
+            f"color:{theme.ORANGE}; font-size:16px; font-weight:700"
+        )
+    else:
+        ui.label("Kuch baaki nahi").style(
+            f"color:{theme.TEAL}; font-size:16px; font-weight:700"
+        )
+
+
+def order_card(row: dict) -> None:
+    """Full order card for the Orders screen (matches the mockup)."""
+    with ui.card().classes("w-full").style(
+        f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
+        f"box-shadow:{CARD_SHADOW}; border:none; padding:18px; gap:12px"
+    ):
+        with ui.row().classes("w-full items-center justify-between no-wrap").style(
+            "gap:10px"
+        ):
+            ui.label(row["customer"]).style(
+                f"color:{theme.TEXT_MAIN}; font-size:20px; font-weight:700"
+            )
+            _status_badge(row)
+
+        # Product × qty · delivery date. "Delivery" prefix only while pending.
+        line = f"{row['product']} × {int(row['quantity'])}"
+        if row["delivery_date"]:
+            prefix = "" if row["delivered"] else "Delivery "
+            line += f" · {prefix}{fmt_date(row['delivery_date'])}"
+        ui.label(line).style(f"color:{theme.TEXT_SECONDARY}; font-size:15px")
+
+        if row["chips"]:
+            with ui.row().classes("items-center").style("gap:8px; flex-wrap:wrap"):
+                for chip in row["chips"]:
+                    _custom_chip(chip)
+
+        with ui.row().classes("w-full items-center justify-between no-wrap").style(
+            "gap:10px"
+        ):
+            ui.label(f"Total {rupee(row['total'])}").style(
+                f"color:{theme.TEXT_MAIN}; font-size:16px; font-weight:600"
+            )
+            _baaki_label(row["balance"])
+
+
+@ui.page("/")
+def home():
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+
+    with get_session() as session:
+        orders_today = calc.todays_order_count(session)
+        money_in = calc.money_in_today(session)
+        money_out = calc.money_out_today(session)
+        baaki = calc.outstanding_balance(session)
+        activity = calc.recent_activity(session)
+
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 110px 20px; gap:20px"
+    ):
+        # Header: date above bold English title, settings icon on the right.
+        with ui.row().classes("w-full items-start justify-between no-wrap"):
+            with ui.column().classes("gap-0"):
+                ui.label(today_line()).style(
+                    f"color:{theme.TEXT_SECONDARY}; font-size:15px; font-weight:500"
+                )
+                ui.label("Hisaab Likho").style(
+                    f"color:{theme.TEXT_MAIN}; font-size:30px; font-weight:700;"
+                    "line-height:1.15"
+                )
+            ui.button(icon="tune").props("round flat").style(
+                f"color:{theme.TEXT_MAIN}; border:1px solid {theme.BORDER};"
+                f"background:{theme.CARD_BG}; width:44px; height:44px"
+            ).tooltip("Settings — coming soon")
+
+        # Summary cards: 2x2. Money-in teal, Baaki orange; others dark.
+        with ui.grid(columns=2).classes("w-full").style("gap:14px"):
+            summary_card("Aaj ke orders", str(orders_today), theme.TEXT_MAIN)
+            summary_card("Paise aaye", rupee(money_in), theme.TEAL)
+            summary_card("Paise gaye", rupee(money_out), theme.TEXT_MAIN)
+            summary_card("Baaki", rupee(baaki), theme.ORANGE)
+
+        # Today's entries
+        ui.label("Aaj ki entries").style(
+            f"color:{theme.TEXT_MAIN}; font-size:20px; font-weight:700;"
+            "margin-top:4px"
+        )
+        with ui.column().classes("w-full").style("gap:12px"):
+            if not activity:
+                ui.label("Abhi tak koi entry nahi — mic dabaakar boliye.").style(
+                    f"color:{theme.TEXT_SECONDARY}"
+                )
+            for item in activity:
+                entry_row(item)
+
+        # "Try a sample" — runs the real confirm flow from saved results, so
+        # the whole speak -> confirm -> save loop works with no API key.
+        ui.label("Sample se try karein").style(
+            f"color:{theme.TEXT_MAIN}; font-size:20px; font-weight:700;"
+            "margin-top:4px"
+        )
+        with ui.grid(columns=2).classes("w-full").style("gap:10px"):
+            for s in sample_data.list_samples():
+                ui.button(
+                    s["label"],
+                    on_click=lambda sid=s["id"]: ui.navigate.to(f"/confirm?sample={sid}"),
+                ).props("unelevated").classes("w-full").style(
+                    f"background:{theme.CARD_BG}; color:{theme.TEAL}; height:52px;"
+                    f"border:1px solid {theme.BORDER}; border-radius:{theme.RADIUS_ROW};"
+                    "font-weight:600; font-size:15px"
+                )
+
+        # Mic button + caption, centered near the bottom.
+        with ui.column().classes("w-full items-center").style(
+            "gap:12px; margin-top:16px"
+        ):
+            ui.button(
+                icon="mic", on_click=lambda: ui.navigate.to("/listen")
+            ).props("round unelevated size=xl").style(
+                f"width:88px; height:88px; min-height:88px; background:{theme.TEAL};"
+                "color:#ffffff; box-shadow:0 12px 26px rgba(14, 107, 90, 0.32)"
+            ).tooltip("Bolkar entry karein")
+            ui.label("Tap karke boliye").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:16px; font-weight:500"
+            )
+
+    bottom_nav("/")
+
+
+# ---------------------------------------------------------------------------
+# Listening screen (prompt 2): speak -> transcribe.
+#
+# Default path: the browser's Web Speech API (no key). Optional upgrade: when
+# SARVAM_API_KEY is set we record with MediaRecorder, POST to /api/transcribe,
+# and Sarvam transcribes it. Python never touches the microphone.
+# ---------------------------------------------------------------------------
+
+# Material icon names map 1:1 to Web Speech language codes. Hindi is default.
+_LANGUAGES = [
+    ("hi-IN", "Hindi"),
+    ("mr-IN", "Marathi"),
+    ("en-IN", "English"),
+]
+
+_CLOSE_SVG = (
+    '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" '
+    'stroke="currentColor" stroke-width="2.4" stroke-linecap="round">'
+    '<path d="M6 6l12 12M18 6L6 18"/></svg>'
+)
+
+_MIC_SVG = (
+    '<svg width="34" height="34" viewBox="0 0 24 24" fill="#ffffff">'
+    '<path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 '
+    '0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>'
+)
+
+_LISTEN_CSS = Template(
+    """
+.hl-wrap { min-height: 100vh; display: flex; flex-direction: column; }
+
+.hl-close {
+  width: 52px; height: 52px; border-radius: 50%;
+  background: $CARD_BG; border: 1px solid $BORDER; color: $TEXT_MAIN;
+  display: flex; align-items: center; justify-content: center; cursor: pointer;
+  flex: none;
+}
+
+.hl-pill {
+  background: $TEAL_TINT; color: $TEAL; border-radius: 999px;
+  padding: 9px 18px; font-size: 15px; font-weight: 600;
+  display: flex; align-items: center; gap: 4px; cursor: pointer;
+  user-select: none;
+}
+.hl-pill.static { cursor: default; }
+
+.hl-status {
+  color: $TEXT_MAIN; font-size: 30px; font-weight: 700;
+  text-align: center; line-height: 1.2;
+}
+.hl-timer { color: $TEXT_SECONDARY; font-size: 17px; font-weight: 500; text-align: center; }
+
+.hl-wave { display: flex; align-items: center; justify-content: center; gap: 5px; height: 84px; }
+.hl-wave span {
+  width: 5px; height: 40px; border-radius: 3px; background: $TEAL;
+  transform: scaleY(0.25); transform-origin: center;
+}
+.hl-wave.active span { animation: hlbar 0.9s ease-in-out infinite; }
+.hl-wave.active span:nth-child(odd)  { animation-duration: 1.15s; }
+.hl-wave.active span:nth-child(3n)   { animation-duration: 0.7s; }
+.hl-wave.active span:nth-child(3n+1) { animation-delay: 0.15s; }
+@keyframes hlbar {
+  0%, 100% { transform: scaleY(0.25); }
+  50%      { transform: scaleY(1.3); }
+}
+
+.hl-card {
+  background: $CARD_BG; border-radius: $RADIUS_CARD;
+  box-shadow: 0 1px 3px rgba(16, 25, 40, 0.05);
+  padding: 22px; min-height: 150px;
+}
+.hl-card-label {
+  color: $TEXT_SECONDARY; font-size: 13px; font-weight: 700; letter-spacing: 0.08em;
+}
+.hl-text { margin-top: 14px; font-size: 26px; font-weight: 600; line-height: 1.4; }
+.hl-final { color: $TEXT_MAIN; }
+.hl-interim { color: $TEXT_SECONDARY; }
+
+.hl-action {
+  width: 92px; height: 92px; border-radius: 50%; border: none; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+}
+.hl-action.stop { background: $ORANGE; box-shadow: 0 12px 26px rgba(180, 83, 10, 0.32); }
+.hl-action.mic  { background: $TEAL;   box-shadow: 0 12px 26px rgba(14, 107, 90, 0.32); }
+.hl-action:disabled { opacity: 0.6; cursor: default; }
+.hl-stop-square { width: 30px; height: 30px; border-radius: 8px; background: #ffffff; }
+
+.hl-action-caption { color: $TEXT_MAIN; font-size: 17px; font-weight: 700; text-align: center; }
+.hl-action-sub { color: $TEXT_SECONDARY; font-size: 14px; text-align: center; min-height: 18px; }
+
+.hl-continue {
+  display: none; align-items: center; justify-content: center; gap: 8px;
+  width: 100%; max-width: 420px; min-height: 52px; border: none; cursor: pointer;
+  background: $TEAL; color: #ffffff; border-radius: $RADIUS_CARD;
+  font-size: 18px; font-weight: 700; margin-top: 4px;
+  box-shadow: 0 10px 22px rgba(14, 107, 90, 0.28);
+}
+"""
+).substitute(
+    CARD_BG=theme.CARD_BG,
+    BORDER=theme.BORDER,
+    TEAL=theme.TEAL,
+    TEAL_TINT=theme.TEAL_TINT,
+    ORANGE=theme.ORANGE,
+    TEXT_MAIN=theme.TEXT_MAIN,
+    TEXT_SECONDARY=theme.TEXT_SECONDARY,
+    RADIUS_CARD=theme.RADIUS_CARD,
+)
+
+# Client-side recognition. __SERVER_MODE__ is replaced per-request (see listen()).
+# Braces are JS, so this is a plain string (not an f-string); MIC_SVG injected too.
+_LISTEN_JS = (
+    """
+(function () {
+  const SERVER_MODE = __SERVER_MODE__;   // true when the Sarvam key is set
+  const MAX_SECONDS = 30;
+  const MIC_SVG = '__MIC_SVG__';
+
+  let lang = 'hi-IN';
+  let state = 'idle';          // idle | listening | working | done | error
+  let lastTranscript = '';     // latest final transcript, for the continue button
+  let seconds = 0;
+  let timerId = null;
+  let recognition = null;
+  let mediaRecorder = null;
+  let stream = null;
+  let chunks = [];
+
+  function $(sel) { return document.querySelector(sel); }
+  function fmt(s) {
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+  function hasWebSpeech() {
+    return 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window;
+  }
+
+  function setStatus(t) { const e = $('.hl-status'); if (e) e.textContent = t; }
+  function setTimer()   { const e = $('.hl-timer'); if (e) e.textContent = fmt(seconds) + ' / ' + fmt(MAX_SECONDS); }
+  function setWave(on)  { const e = $('.hl-wave'); if (e) e.classList.toggle('active', on); }
+  function setFinal(t)  { const e = $('.hl-final'); if (e) e.textContent = t; }
+  function setInterim(t){ const e = $('.hl-interim'); if (e) e.textContent = t; }
+
+  function startTimer() {
+    seconds = 0; setTimer();
+    timerId = setInterval(function () {
+      seconds += 1; setTimer();
+      if (seconds >= MAX_SECONDS) { stop(); }
+    }, 1000);
+  }
+  function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
+
+  function showStop() {
+    const btn = $('.hl-action');
+    btn.disabled = false;
+    btn.classList.remove('mic'); btn.classList.add('stop');
+    btn.innerHTML = '<span class="hl-stop-square"></span>';
+    $('.hl-action-caption').textContent = 'Ho gaya';
+    $('.hl-action-sub').textContent = 'Chup hone par apne aap ruk jayega';
+  }
+  function showRetry() {
+    const btn = $('.hl-action');
+    btn.disabled = false;
+    btn.classList.remove('stop'); btn.classList.add('mic');
+    btn.innerHTML = MIC_SVG;
+    $('.hl-action-caption').textContent = 'Phir se boliye';
+    $('.hl-action-sub').textContent = '';
+  }
+
+  function showContinue(on) {
+    const e = $('.hl-continue');
+    if (e) { e.style.display = on ? 'inline-flex' : 'none'; }
+  }
+
+  function toDone(text) {
+    state = 'done';
+    stopTimer(); setWave(false); setInterim('');
+    const clean = (text || '').trim();
+    lastTranscript = clean;
+    setFinal(clean);
+    setStatus(clean ? 'Ho gaya' : 'Kuch sunai nahi diya');
+    if (!clean) { $('.hl-card-label').textContent = 'AAPNE KAHA'; }
+    showRetry();
+    showContinue(!!clean);   // only offer "continue" when we actually heard something
+  }
+
+  function toError(msg) {
+    state = 'error';
+    stopTimer(); setWave(false); setInterim('');
+    setStatus(msg);
+    showRetry();
+  }
+
+  // ---- default path: browser Web Speech API ----
+  function startWebSpeech() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    recognition = new SR();
+    recognition.lang = lang;
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    let collected = '';
+
+    recognition.onresult = function (e) {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const r = e.results[i];
+        if (r.isFinal) { collected += r[0].transcript; }
+        else { interim += r[0].transcript; }
+      }
+      setFinal(collected);
+      setInterim(interim);
+    };
+    recognition.onerror = function (e) {
+      if (e.error === 'no-speech' || e.error === 'aborted') { return; }
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        toError('Mic ki permission nahi mili. Browser settings mein allow karein.');
+        return;
+      }
+      toError('Sun nahi paaye. Phir se try karein.');
+    };
+    recognition.onend = function () {
+      if (state === 'listening') { toDone(collected); }
+    };
+
+    try {
+      recognition.start();
+      state = 'listening';
+      setStatus('Sun rahe hain…');
+      setWave(true); startTimer(); showStop();
+    } catch (err) {
+      toError('Shuru nahi hua. Phir se try karein.');
+    }
+  }
+
+  function restartRecognition() {
+    if (!recognition) { return; }
+    recognition.onend = null;            // don't finalise on a language swap
+    try { recognition.stop(); } catch (e) {}
+    recognition = null;
+    setFinal(''); setInterim('');
+    startWebSpeech();
+  }
+
+  // ---- optional path: record + send to the server (Sarvam) ----
+  function stopTracks() {
+    if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+  }
+
+  async function startServer() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toError('Is browser mein recording support nahi hai.');
+      return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      toError('Mic ki permission nahi mili. Browser settings mein allow karein.');
+      return;
+    }
+    chunks = [];
+    mediaRecorder = new MediaRecorder(stream);
+    mediaRecorder.ondataavailable = function (e) { if (e.data.size) { chunks.push(e.data); } };
+    mediaRecorder.onstop = function () { stopTracks(); sendToServer(); };
+    mediaRecorder.start();
+    state = 'listening';
+    setStatus('Sun rahe hain…');
+    setWave(true); startTimer(); showStop();
+  }
+
+  async function sendToServer() {
+    state = 'working';
+    stopTimer(); setWave(false);
+    setStatus('Likh rahe hain…');
+    const btn = $('.hl-action'); if (btn) { btn.disabled = true; }
+
+    const type = (mediaRecorder && mediaRecorder.mimeType) || 'audio/webm';
+    const ext = type.indexOf('ogg') >= 0 ? '.ogg'
+              : (type.indexOf('mp4') >= 0 ? '.mp4' : '.webm');
+    const blob = new Blob(chunks, { type: type });
+    const fd = new FormData();
+    fd.append('file', blob, 'audio' + ext);
+
+    try {
+      const resp = await fetch('/api/transcribe', { method: 'POST', body: fd });
+      const data = await resp.json();
+      if (!resp.ok) { toError(data.error || 'Transcribe nahi ho paaya.'); }
+      else { toDone(data.transcript || ''); }
+    } catch (err) {
+      toError('Server se baat nahi ho paayi.');
+    }
+    mediaRecorder = null;
+  }
+
+  // ---- shared controls ----
+  function stop() {
+    if (state !== 'listening') { return; }
+    if (recognition) { try { recognition.stop(); } catch (e) {} }
+    else if (mediaRecorder) { try { mediaRecorder.stop(); } catch (e) {} }
+  }
+
+  window.hlSetLang = function (code, label) {
+    lang = code;
+    const e = $('.hl-lang-text'); if (e) { e.textContent = label; }
+    if (state === 'listening' && recognition) { restartRecognition(); }
+  };
+
+  window.hlAction = function () {
+    if (state === 'working') { return; }
+    if (state === 'listening') { stop(); } else { hlStart(); }
+  };
+
+  function hlStart() {
+    setFinal(''); setInterim(''); showContinue(false);
+    if (SERVER_MODE) { startServer(); }
+    else if (hasWebSpeech()) { startWebSpeech(); }
+    else {
+      toError('Is browser mein voice support nahi hai. Chrome kholein ya Sarvam key set karein.');
+    }
+  }
+
+  window.hlInit = function () {
+    const btn = $('.hl-action');
+    if (btn) { btn.addEventListener('click', window.hlAction); }
+    const cont = $('.hl-continue');
+    if (cont) {
+      cont.addEventListener('click', function () {
+        if (lastTranscript) {
+          window.location.href = '/confirm?t=' + encodeURIComponent(lastTranscript);
+        }
+      });
+    }
+    if (!SERVER_MODE && !hasWebSpeech()) {
+      toError('Is browser mein voice support nahi hai. Chrome kholein ya Sarvam key set karein.');
+      return;
+    }
+    hlStart();   // auto-start: the user already tapped the mic to get here
+  };
+})();
+"""
+).replace("__MIC_SVG__", _MIC_SVG.replace("'", "\\'"))
+
+
+def _pick_language(code: str, label: str, menu) -> None:
+    """Language menu choice — tell the client to switch recognition language."""
+    menu.close()
+    ui.run_javascript(f'window.hlSetLang && window.hlSetLang("{code}", "{label}")')
+
+
+@app.post("/api/transcribe")
+async def api_transcribe(file: UploadFile = File(...)):
+    """Optional server STT. Degrades gracefully: never raises to the client."""
+    if not stt.server_stt_enabled():
+        return JSONResponse({"error": "Key not set"}, status_code=400)
+
+    audio = await file.read()
+    suffix = os.path.splitext(file.filename or "")[1] or ".webm"
+    try:
+        transcript, language = await run_in_threadpool(stt.transcribe, audio, suffix)
+    except Exception as exc:  # noqa: BLE001 — surface a short message, never crash
+        return JSONResponse({"error": str(exc)}, status_code=502)
+    return {"transcript": transcript, "language": language}
+
+
+@ui.page("/listen")
+async def listen():
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+    ui.add_head_html(f"<style>{_LISTEN_CSS}</style>")
+
+    server_mode = stt.server_stt_enabled()
+
+    with ui.column().classes("w-full max-w-md mx-auto hl-wrap").style(
+        "padding:20px; gap:22px"
+    ):
+        # Top row: close (left), language pill (right).
+        with ui.row().classes("w-full items-center justify-between no-wrap"):
+            ui.html(_CLOSE_SVG).classes("hl-close").on(
+                "click", lambda: ui.navigate.to("/")
+            )
+            if server_mode:
+                # Sarvam auto-detects the language (code-mixed), so no picker.
+                with ui.element("div").classes("hl-pill static"):
+                    ui.label("Auto").classes("hl-lang-text")
+            else:
+                with ui.element("div").classes("hl-pill") as pill:
+                    ui.label("Hindi").classes("hl-lang-text")
+                    ui.icon("expand_more").style("font-size:18px")
+                    menu = ui.menu()
+                    with menu:
+                        for code, label in _LANGUAGES:
+                            ui.menu_item(
+                                label,
+                                lambda c=code, n=label: _pick_language(c, n, menu),
+                            )
+                pill.on("click", menu.open)
+
+        # Status + timer.
+        with ui.column().classes("w-full items-center").style("gap:6px"):
+            ui.html('<div class="hl-status">Taiyaar…</div>')
+            ui.html('<div class="hl-timer">0:00 / 0:30</div>')
+
+        # Waveform (CSS-animated while listening).
+        ui.html('<div class="hl-wave">' + "<span></span>" * 13 + "</div>")
+
+        # Transcript card. Final text is dark, interim (live) text is grey.
+        ui.html(
+            '<div class="hl-card">'
+            '<div class="hl-card-label">AAPNE KAHA</div>'
+            '<div class="hl-text">'
+            '<span class="hl-final"></span><span class="hl-interim"></span>'
+            "</div></div>"
+        ).classes("w-full")
+
+        # Push the control to the bottom.
+        ui.element("div").style("flex:1; min-height:12px")
+
+        # Action button + captions (fully driven by the client script).
+        with ui.column().classes("w-full items-center").style(
+            "gap:10px; padding-bottom:16px"
+        ):
+            ui.html(
+                '<button class="hl-action stop" type="button">'
+                '<span class="hl-stop-square"></span></button>'
+            )
+            ui.html('<div class="hl-action-caption">Ho gaya</div>')
+            ui.html(
+                '<div class="hl-action-sub">'
+                "Chup hone par apne aap ruk jayega</div>"
+            )
+            # Shown by the client once a transcript is ready — go to confirm.
+            ui.html(
+                '<button class="hl-continue" type="button">'
+                "Aage badhein →</button>"
+            ).classes("w-full")
+
+    js = _LISTEN_JS.replace("__SERVER_MODE__", "true" if server_mode else "false")
+    ui.add_body_html(f"<script>{js}</script>")
+
+    # Run once the browser is connected, so the elements and script both exist.
+    await ui.context.client.connected()
+    ui.run_javascript("window.hlInit && window.hlInit()")
+
+
+# ---------------------------------------------------------------------------
+# Confirm screen (prompt 3): transcript -> extracted fields -> confirm -> save.
+#
+# The LLM (sarvam-105b) extracts fields only; every rupee shown here is computed
+# in Python. The user hears a spoken summary, can edit ("Badlo"), then saves
+# ("Haan, save karo"). With no key we fall back to sample entries.
+# ---------------------------------------------------------------------------
+
+_MODE_OPTIONS = {"cash": "Cash", "upi": "UPI", "bank": "Bank transfer", "card": "Card"}
+_INTENT_TITLE = {"order": "Naya order", "payment": "Payment", "purchase": "Kharidari"}
+
+
+def _log_attempts(transcript: str, result: "extract.ExtractResult") -> None:
+    """Record every extraction attempt (incl. retries) in the entry log."""
+    with get_session() as session:
+        if not result.attempts:
+            session.add(
+                EntryLog(transcript=transcript, extracted=None, model=result.model)
+            )
+        for attempt in result.attempts:
+            extracted = attempt.data or {
+                "error": attempt.error,
+                "raw": (attempt.raw or "")[:1000],
+            }
+            session.add(
+                EntryLog(transcript=transcript, extracted=extracted, model=result.model)
+            )
+        session.commit()
+
+
+def _state_from_entry(entry) -> dict:
+    """Flatten a pydantic entry into a plain, editable dict for the UI."""
+    if isinstance(entry, extract.NewOrder):
+        return {
+            "intent": "order",
+            "customer": entry.customer or "",
+            "product": entry.product or "",
+            "quantity": entry.quantity or 1,
+            "unit_price": entry.unit_price or 0,
+            "advance": entry.advance or 0,
+            "payment_mode": entry.payment_mode or "cash",
+            "delivery_date": entry.delivery_date.isoformat() if entry.delivery_date else "",
+            "custom_add": ", ".join(entry.customizations_add),
+            "custom_remove": ", ".join(entry.customizations_remove),
+        }
+    if isinstance(entry, extract.PaymentEntry):
+        return {
+            "intent": "payment",
+            "customer": entry.customer or "",
+            "amount": entry.amount or 0,
+            "direction": entry.direction or "in",
+            "mode": entry.mode or "cash",
+        }
+    return {
+        "intent": "purchase",
+        "item": entry.item or "",
+        "quantity": entry.quantity or 1,
+        "unit": entry.unit or "",
+        "cost": entry.cost or 0,
+    }
+
+
+def _entry_from_state(state: dict):
+    """Rebuild a pydantic entry from the (possibly edited) UI dict, for saving."""
+    intent = state["intent"]
+    if intent == "order":
+        entry = extract.NewOrder(
+            customer=state["customer"] or None,
+            product=state["product"] or None,
+            quantity=int(state["quantity"] or 1),
+            unit_price=float(state["unit_price"] or 0),
+            advance=float(state["advance"] or 0),
+            payment_mode=state["payment_mode"] or None,
+            customizations_add=_split(state["custom_add"]),
+            customizations_remove=_split(state["custom_remove"]),
+            delivery=state["delivery_date"] or None,
+        )
+        entry.delivery_date = extract.parse_delivery(state["delivery_date"])
+        return entry
+    if intent == "payment":
+        return extract.PaymentEntry(
+            customer=state["customer"] or None,
+            amount=float(state["amount"] or 0),
+            direction=state["direction"],
+            mode=state["mode"] or None,
+        )
+    return extract.PurchaseEntry(
+        item=state["item"] or None,
+        quantity=float(state["quantity"] or 1),
+        unit=state["unit"] or None,
+        cost=float(state["cost"] or 0),
+    )
+
+
+def _split(text: str) -> list:
+    return [p.strip() for p in (text or "").split(",") if p.strip()]
+
+
+def _spoken_summary(state: dict) -> str:
+    """Short, natural read-aloud line (Hindi). No arithmetic in the model — here."""
+    intent = state["intent"]
+    if intent == "order":
+        t = calc.order_totals(state["quantity"], state["unit_price"], state["advance"])
+        who = f"{state['customer']} ji" if state["customer"] else "Order"
+        parts = [who, f"{int(state['quantity'] or 0)} {state['product'] or 'item'}".strip()]
+        parts.append(f"{int(t['total'])} rupaye")
+        if t["advance"]:
+            mode = _MODE_OPTIONS.get(state["payment_mode"], "")
+            parts.append(f"{int(t['advance'])} rupaye {mode} advance mila")
+        parts.append(f"{int(t['balance'])} rupaye baaki")
+        return ", ".join(p for p in parts if p) + ". Sahi hai?"
+    if intent == "payment":
+        who = state["customer"] or "Customer"
+        mode = _MODE_OPTIONS.get(state["mode"], "")
+        verb = "mila" if state["direction"] == "in" else "diya"
+        return f"{who} se {int(state['amount'] or 0)} rupaye {mode} {verb}. Sahi hai?"
+    unit = state["unit"] or ""
+    return (
+        f"{state['item'] or 'Saamaan'} {int(state['quantity'] or 0)} {unit}, "
+        f"{int(state['cost'] or 0)} rupaye ka kharida. Sahi hai?"
+    ).replace("  ", " ")
+
+
+def _speak(text: str) -> None:
+    """Read the summary aloud via the browser's speech synthesis (no keys)."""
+    payload = json.dumps(text)
+    ui.run_javascript(
+        "try {"
+        "  window.speechSynthesis.cancel();"
+        f"  var u = new SpeechSynthesisUtterance({payload});"
+        "  u.lang = 'hi-IN'; u.rate = 0.95;"
+        "  window.speechSynthesis.speak(u);"
+        "} catch (e) {}"
+    )
+
+
+def _confirm_header(title: str) -> None:
+    with ui.row().classes("w-full items-center no-wrap").style("gap:12px"):
+        ui.html(_CLOSE_SVG).classes("hl-close").on("click", lambda: ui.navigate.to("/"))
+        ui.label(title).style(
+            f"color:{theme.TEXT_MAIN}; font-size:26px; font-weight:700"
+        )
+
+
+def _view_row(label: str, value: str) -> None:
+    with ui.row().classes("w-full items-center justify-between no-wrap").style(
+        f"padding:11px 0; border-bottom:1px solid {theme.BORDER}; gap:12px"
+    ):
+        ui.label(label).style(f"color:{theme.TEXT_SECONDARY}; font-size:15px")
+        ui.label(value or "—").style(
+            f"color:{theme.TEXT_MAIN}; font-size:16px; font-weight:600; text-align:right"
+        )
+
+
+def _sample_buttons() -> None:
+    ui.label("Sample se try karein:").style(
+        f"color:{theme.TEXT_SECONDARY}; font-size:15px; margin-top:6px"
+    )
+    with ui.column().classes("w-full").style("gap:10px"):
+        for s in sample_data.list_samples():
+            ui.button(
+                s["label"],
+                on_click=lambda sid=s["id"]: ui.navigate.to(f"/confirm?sample={sid}"),
+            ).props("unelevated").classes("w-full").style(
+                f"background:{theme.CARD_BG}; color:{theme.TEAL}; height:52px;"
+                f"border:1px solid {theme.BORDER}; border-radius:{theme.RADIUS_ROW};"
+                "font-weight:600; font-size:16px"
+            )
+
+
+def _message_page(title: str, message: str, with_samples: bool = True) -> None:
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px; gap:18px"
+    ):
+        _confirm_header(title)
+        with ui.card().classes("w-full").style(
+            f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
+            f"box-shadow:{CARD_SHADOW}; border:none; padding:22px; gap:10px"
+        ):
+            ui.label(message).style(
+                f"color:{theme.TEXT_MAIN}; font-size:17px; font-weight:600"
+            )
+        ui.button(
+            "Phir se boliye", on_click=lambda: ui.navigate.to("/listen")
+        ).props("unelevated").classes("w-full").style(
+            f"background:{theme.TEAL}; color:#ffffff; height:52px;"
+            f"border-radius:{theme.RADIUS_ROW}; font-weight:700; font-size:17px"
+        )
+        if with_samples:
+            _sample_buttons()
+
+
+@ui.page("/confirm")
+async def confirm(t: str = "", sample: str = ""):
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+    ui.add_head_html(f"<style>{_LISTEN_CSS}</style>")  # reuse .hl-close
+
+    transcript = (t or "").strip()
+    entry = None
+
+    if sample:
+        entry = sample_data.sample_entry(sample)
+        if entry is None:
+            _message_page("Confirm", "Sample nahi mila.")
+            return
+        transcript = sample_data.sample_transcript(sample) or f"Sample: {sample}"
+    elif not extract.key_configured():
+        # Extraction needs the Sarvam key; degrade to samples, never crash.
+        _message_page(
+            "Confirm",
+            "Extraction key not set — Sarvam key ke bina transcript se fields "
+            "nahi nikaal sakte. Niche sample se poora flow dekhein.",
+        )
+        return
+    else:
+        result = await run.io_bound(extract.extract_entry, transcript)
+        _log_attempts(transcript, result)
+        entry = result.entry
+        if entry is None:
+            _message_page("Samajh nahi aaya", result.error or "Phir se boliye.")
+            return
+
+    state = _state_from_entry(entry)
+    ui_state = {"editing": False}
+
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 40px 20px; gap:18px"
+    ):
+        _confirm_header(_INTENT_TITLE.get(state["intent"], "Confirm"))
+
+        # What the app heard.
+        with ui.row().classes("w-full items-center no-wrap").style("gap:8px"):
+            ui.icon("hearing").style(f"color:{theme.TEXT_SECONDARY}; font-size:18px")
+            ui.label(transcript).style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:14px; font-style:italic"
+            )
+
+        @ui.refreshable
+        def card() -> None:
+            editing = ui_state["editing"]
+            with ui.card().classes("w-full").style(
+                f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
+                f"box-shadow:{CARD_SHADOW}; border:none; padding:20px; gap:4px"
+            ):
+                if state["intent"] == "order":
+                    _order_fields(state, editing)
+                elif state["intent"] == "payment":
+                    _payment_fields(state, editing)
+                else:
+                    _purchase_fields(state, editing)
+
+            # Totals (orders only) — always recomputed in Python from state.
+            if state["intent"] == "order":
+                _order_totals_card(state)
+
+        card()
+
+        # Replay the spoken summary on demand.
+        ui.button(
+            "🔊 Dobara suno",
+            on_click=lambda: _speak(_spoken_summary(state)),
+        ).props("flat").style(
+            f"color:{theme.TEAL}; font-weight:600; align-self:flex-start"
+        )
+
+        # Actions: Badlo (edit) / Theek hai (done editing) + Haan, save karo.
+        @ui.refreshable
+        def actions() -> None:
+            if ui_state["editing"]:
+                ui.button("Theek hai", on_click=_done_editing).props(
+                    "unelevated"
+                ).classes("w-full").style(
+                    f"background:{theme.TEAL}; color:#ffffff; height:54px;"
+                    f"border-radius:{theme.RADIUS_ROW}; font-weight:700; font-size:18px"
+                )
+                return
+            with ui.column().classes("w-full").style("gap:12px"):
+                ui.button("Haan, save karo", on_click=_save).props(
+                    "unelevated"
+                ).classes("w-full").style(
+                    f"background:{theme.TEAL}; color:#ffffff; height:56px;"
+                    f"border-radius:{theme.RADIUS_ROW}; font-weight:700; font-size:19px;"
+                    "box-shadow:0 10px 22px rgba(14, 107, 90, 0.28)"
+                )
+                ui.button("Badlo", on_click=_edit).props("unelevated").classes(
+                    "w-full"
+                ).style(
+                    f"background:{theme.CARD_BG}; color:{theme.ORANGE}; height:52px;"
+                    f"border:1px solid {theme.BORDER}; border-radius:{theme.RADIUS_ROW};"
+                    "font-weight:700; font-size:17px"
+                )
+
+        def _edit() -> None:
+            ui_state["editing"] = True
+            card.refresh()
+            actions.refresh()
+
+        def _done_editing() -> None:
+            ui_state["editing"] = False
+            card.refresh()
+            actions.refresh()
+            _speak(_spoken_summary(state))
+
+        def _save() -> None:
+            try:
+                final = _entry_from_state(state)
+                with get_session() as session:
+                    if state["intent"] == "order":
+                        msg = save_entry.save_order(session, final)
+                    elif state["intent"] == "payment":
+                        msg = save_entry.save_payment(session, final)
+                    else:
+                        msg = save_entry.save_purchase(session, final)
+            except Exception as exc:  # noqa: BLE001 - show the problem, don't crash
+                ui.notify(f"Save nahi hua: {exc}", type="negative")
+                return
+            ui.notify(f"✓ {msg}", type="positive")
+            ui.navigate.to("/")
+
+        actions()
+
+    # Speak the summary once the page is live.
+    await ui.context.client.connected()
+    _speak(_spoken_summary(state))
+
+
+def _order_fields(state: dict, editing: bool) -> None:
+    if editing:
+        ui.input("Customer").bind_value(state, "customer").props("outlined dense").classes("w-full")
+        ui.input("Product").bind_value(state, "product").props("outlined dense").classes("w-full")
+        ui.number("Quantity", min=1).bind_value(state, "quantity").props("outlined dense").classes("w-full")
+        ui.number("Unit price (₹)", min=0).bind_value(state, "unit_price").props("outlined dense").classes("w-full")
+        ui.number("Advance (₹)", min=0).bind_value(state, "advance").props("outlined dense").classes("w-full")
+        ui.select(_MODE_OPTIONS, label="Payment mode").bind_value(state, "payment_mode").props("outlined dense").classes("w-full")
+        ui.input("Delivery (YYYY-MM-DD)").bind_value(state, "delivery_date").props("outlined dense").classes("w-full")
+        ui.input("Add karein").bind_value(state, "custom_add").props("outlined dense").classes("w-full")
+        ui.input("Hatayein").bind_value(state, "custom_remove").props("outlined dense").classes("w-full")
+        return
+    _view_row("Customer", state["customer"])
+    _view_row("Product", state["product"])
+    _view_row("Quantity", str(int(state["quantity"] or 0)))
+    _view_row("Unit price", rupee(state["unit_price"]))
+    _view_row("Payment mode", _MODE_OPTIONS.get(state["payment_mode"], "—"))
+    if state["delivery_date"]:
+        _view_row("Delivery", state["delivery_date"])
+    if state["custom_add"]:
+        _view_row("Add", state["custom_add"])
+    if state["custom_remove"]:
+        _view_row("Hatayein", state["custom_remove"])
+
+
+def _payment_fields(state: dict, editing: bool) -> None:
+    if editing:
+        ui.input("Customer").bind_value(state, "customer").props("outlined dense").classes("w-full")
+        ui.number("Amount (₹)", min=0).bind_value(state, "amount").props("outlined dense").classes("w-full")
+        ui.select({"in": "Mila (in)", "out": "Diya (out)"}, label="Direction").bind_value(state, "direction").props("outlined dense").classes("w-full")
+        ui.select(_MODE_OPTIONS, label="Mode").bind_value(state, "mode").props("outlined dense").classes("w-full")
+        return
+    _view_row("Customer", state["customer"])
+    _view_row("Amount", rupee(state["amount"]))
+    _view_row("Direction", "Mila (in)" if state["direction"] == "in" else "Diya (out)")
+    _view_row("Mode", _MODE_OPTIONS.get(state["mode"], "—"))
+
+
+def _purchase_fields(state: dict, editing: bool) -> None:
+    if editing:
+        ui.input("Item").bind_value(state, "item").props("outlined dense").classes("w-full")
+        ui.number("Quantity", min=0).bind_value(state, "quantity").props("outlined dense").classes("w-full")
+        ui.input("Unit (kg, dozen…)").bind_value(state, "unit").props("outlined dense").classes("w-full")
+        ui.number("Cost (₹)", min=0).bind_value(state, "cost").props("outlined dense").classes("w-full")
+        return
+    _view_row("Item", state["item"])
+    _view_row("Quantity", str(int(state["quantity"] or 0)))
+    _view_row("Unit", state["unit"])
+    _view_row("Cost", rupee(state["cost"]))
+
+
+def _order_totals_card(state: dict) -> None:
+    t = calc.order_totals(state["quantity"], state["unit_price"], state["advance"])
+    with ui.card().classes("w-full").style(
+        f"background:{theme.TEAL_TINT}; border-radius:{theme.RADIUS_CARD};"
+        "box-shadow:none; border:none; padding:18px; gap:8px"
+    ):
+        _totals_row("Total", rupee(t["total"]), theme.TEXT_MAIN)
+        _totals_row("Advance", rupee(t["advance"]), theme.TEAL)
+        _totals_row("Baaki", rupee(t["balance"]), theme.ORANGE, big=True)
+
+
+def _totals_row(label: str, value: str, color: str, big: bool = False) -> None:
+    size = "22px" if big else "16px"
+    with ui.row().classes("w-full items-center justify-between no-wrap"):
+        ui.label(label).style(
+            f"color:{theme.TEXT_SECONDARY}; font-size:15px;"
+            f"font-weight:{700 if big else 500}"
+        )
+        ui.label(value).style(f"color:{color}; font-size:{size}; font-weight:700")
+
+
+# ---------------------------------------------------------------------------
+# Orders screen (prompt 4): every order, with All / To Make / Deliver filters.
+# ---------------------------------------------------------------------------
+
+def _filter_chip(text: str, count: int, active: bool, path: str) -> None:
+    bg = theme.TEXT_MAIN if active else theme.CARD_BG
+    fg = "#FFFFFF" if active else theme.TEXT_MAIN
+    border = "none" if active else f"1px solid {theme.BORDER}"
+    ui.label(f"{text} · {count}").style(
+        f"background:{bg}; color:{fg}; border:{border}; border-radius:999px;"
+        "padding:10px 18px; font-size:15px; font-weight:700; cursor:pointer;"
+        "white-space:nowrap"
+    ).on("click", lambda p=path: ui.navigate.to(p))
+
+
+def _naya_order_fab() -> None:
+    """Floating 'Naya order' mic button, above the bottom nav (Orders screen)."""
+    with ui.page_sticky(position="bottom-right", x_offset=18, y_offset=86):
+        with ui.row().classes("items-center no-wrap").style(
+            f"background:{theme.TEAL}; color:#ffffff; border-radius:999px;"
+            "padding:0 24px; height:56px; gap:8px; cursor:pointer;"
+            "box-shadow:0 12px 26px rgba(14, 107, 90, 0.32)"
+        ).on("click", lambda: ui.navigate.to("/listen")):
+            ui.icon("mic").style("color:#ffffff; font-size:22px")
+            ui.label("Naya order").style(
+                "color:#ffffff; font-size:17px; font-weight:700"
+            )
+
+
+@ui.page("/orders")
+def orders_page(f: str = "all"):
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+
+    with get_session() as session:
+        data = calc.order_list(session, f)
+    rows, counts = data["rows"], data["counts"]
+
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 120px 20px; gap:18px"
+    ):
+        _page_header("Orders", "search", "Search — coming soon")
+
+        with ui.row().classes("w-full items-center").style("gap:10px; flex-wrap:wrap"):
+            _filter_chip("Sab", counts["all"], f == "all", "/orders?f=all")
+            _filter_chip(
+                "Banana hai", counts["to_make"], f == "to_make", "/orders?f=to_make"
+            )
+            _filter_chip("Deliver", counts["deliver"], f == "deliver", "/orders?f=deliver")
+
+        if not rows:
+            ui.label("Is filter mein koi order nahi.").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:16px; margin-top:8px"
+            )
+        with ui.column().classes("w-full").style("gap:14px"):
+            for row in rows:
+                order_card(row)
+
+    _naya_order_fab()
+    bottom_nav("/orders")
+
+
+# ---------------------------------------------------------------------------
+# Pending screen (prompt 4): to-make orders, grouped by urgency, each with a
+# "Deliver ho gaya" button that marks it delivered and drops it from the list.
+# ---------------------------------------------------------------------------
+
+def _pending_card(row: dict, overdue: bool, on_deliver) -> None:
+    with ui.card().classes("w-full").style(
+        f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
+        f"box-shadow:{CARD_SHADOW}; border:none; padding:18px; gap:12px"
+    ):
+        with ui.row().classes("w-full items-center justify-between no-wrap").style(
+            "gap:10px"
+        ):
+            ui.label(row["customer"]).style(
+                f"color:{theme.TEXT_MAIN}; font-size:20px; font-weight:700"
+            )
+            _baaki_label(row["balance"])
+
+        # Product × qty · delivery date (date in orange when overdue).
+        date_color = theme.ORANGE if overdue else theme.TEXT_SECONDARY
+        date_text = fmt_date(row["delivery_date"]) if row["delivery_date"] else "Date nahi"
+        with ui.row().classes("items-center").style("gap:5px; flex-wrap:wrap"):
+            ui.label(f"{row['product']} × {int(row['quantity'])} ·").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:15px"
+            )
+            ui.label(date_text).style(
+                f"color:{date_color}; font-size:15px; font-weight:600"
+            )
+
+        if row["chips"]:
+            with ui.row().classes("items-center").style("gap:8px; flex-wrap:wrap"):
+                for chip in row["chips"]:
+                    _custom_chip(chip)
+
+        ui.button(
+            "Deliver ho gaya",
+            icon="check_circle",
+            on_click=lambda oid=row["id"]: on_deliver(oid),
+        ).props("unelevated").classes("w-full").style(
+            f"background:{theme.TEAL_TINT}; color:{theme.TEAL}; height:48px;"
+            f"border-radius:{theme.RADIUS_ROW}; font-weight:700; font-size:16px;"
+            "box-shadow:none"
+        )
+
+
+@ui.page("/pending")
+def pending_page():
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 120px 20px; gap:18px"
+    ):
+        _page_header("Pending")
+
+        @ui.refreshable
+        def pending_list() -> None:
+            with get_session() as session:
+                groups = calc.pending_groups(session)
+
+            if not groups:
+                ui.label("Sab deliver ho gaya! Koi pending order nahi. 🎉").style(
+                    f"color:{theme.TEXT_SECONDARY}; font-size:16px"
+                )
+                return
+
+            for group in groups:
+                head_color = theme.ORANGE if group["key"] == "overdue" else theme.TEXT_MAIN
+                ui.label(f"{group['label']} · {len(group['rows'])}").style(
+                    f"color:{head_color}; font-size:17px; font-weight:700;"
+                    "margin-top:6px"
+                )
+                with ui.column().classes("w-full").style("gap:14px"):
+                    for row in group["rows"]:
+                        _pending_card(
+                            row,
+                            overdue=(group["key"] == "overdue"),
+                            on_deliver=_deliver,
+                        )
+
+        def _deliver(order_id: int) -> None:
+            with get_session() as session:
+                changed = save_entry.mark_delivered(session, order_id)
+            if changed:
+                ui.notify("✓ Deliver ho gaya", type="positive")
+            pending_list.refresh()
+
+        pending_list()
+
+    bottom_nav("/pending")
+
+
+# ---------------------------------------------------------------------------
+# Payments screen (prompt 4): total owed + one card per customer who owes.
+# ---------------------------------------------------------------------------
+
+def _customer_balance_card(entry: dict) -> None:
+    with ui.card().classes("w-full").style(
+        f"background:{theme.CARD_BG}; border-radius:{theme.RADIUS_CARD};"
+        f"box-shadow:{CARD_SHADOW}; border:none; padding:18px; gap:10px"
+    ):
+        with ui.row().classes("w-full items-center justify-between no-wrap").style(
+            "gap:10px"
+        ):
+            ui.label(entry["customer"]).style(
+                f"color:{theme.TEXT_MAIN}; font-size:20px; font-weight:700"
+            )
+            ui.label(rupee(entry["balance"])).style(
+                f"color:{theme.ORANGE}; font-size:20px; font-weight:700"
+            )
+        ui.label(f"{entry['orders']} order baaki").style(
+            f"color:{theme.TEXT_SECONDARY}; font-size:14px"
+        )
+        ui.button(
+            "WhatsApp par yaad dilao",
+            on_click=lambda: ui.notify("Yeh feature abhi aane wala hai", type="info"),
+        ).props("unelevated").classes("w-full").style(
+            f"background:{theme.CARD_BG}; color:{theme.TEAL}; height:48px;"
+            f"border:1px solid {theme.TEAL}; border-radius:{theme.RADIUS_ROW};"
+            "font-weight:700; font-size:15px; box-shadow:none"
+        )
+
+
+@ui.page("/payments")
+def payments_page():
+    theme.apply()
+    ui.add_head_html(
+        '<meta name="viewport" '
+        'content="width=device-width, initial-scale=1, maximum-scale=1">'
+    )
+
+    with get_session() as session:
+        data = calc.balances_by_customer(session)
+    total, items = data["total"], data["items"]
+
+    with ui.column().classes("w-full max-w-md mx-auto").style(
+        "padding:24px 20px 120px 20px; gap:16px"
+    ):
+        _page_header("Baaki paise")
+
+        # Kul baaki — the total still owed, highlighted.
+        with ui.card().classes("w-full").style(
+            f"background:{theme.ORANGE_TINT}; border-radius:{theme.RADIUS_CARD};"
+            "box-shadow:none; border:none; padding:20px"
+        ):
+            with ui.row().classes("w-full items-center justify-between no-wrap"):
+                ui.label("Kul baaki").style(
+                    f"color:{theme.TEXT_MAIN}; font-size:18px; font-weight:700"
+                )
+                ui.label(rupee(total)).style(
+                    f"color:{theme.ORANGE}; font-size:30px; font-weight:700; line-height:1"
+                )
+
+        if not items:
+            ui.label("Sab clear! Kisi ka paisa baaki nahi. 🎉").style(
+                f"color:{theme.TEXT_SECONDARY}; font-size:16px"
+            )
+        with ui.column().classes("w-full").style("gap:14px"):
+            for entry in items:
+                _customer_balance_card(entry)
+
+    bottom_nav("/payments")
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    ui.run(host="0.0.0.0", port=8080, title="hisaab-likho", reload=False)
