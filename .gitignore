@@ -1,17 +1,24 @@
 # Secrets — never commit
 .env
+.env.local
+.env.*.local
 
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Caches / coverage
+.vite/
+coverage/
+
+# Logs
+*.log
+npm-debug.log*
 
 # OS / editor
 .DS_Store
 .idea/
 .vscode/
-
-# Claude
-CLAUDE.md
