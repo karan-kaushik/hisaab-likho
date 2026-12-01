@@ -5,6 +5,10 @@ import { render as renderHome } from "./screens/home";
 import { render as renderOrders } from "./screens/orders";
 import { render as renderPending } from "./screens/pending";
 import { render as renderPayments } from "./screens/payments";
+import { render as renderHisaab } from "./screens/hisaab";
+import { render as renderReports } from "./screens/reports";
+import { render as renderMaterials } from "./screens/materials";
+import { render as renderRecipes } from "./screens/recipes";
 import { render as renderSettings } from "./screens/settings";
 import { demoEnabled, seedDemoData } from "./demo";
 
@@ -22,6 +26,10 @@ const RENDERERS: Record<Route, (ctx: ScreenContext) => Promise<HTMLElement>> = {
   orders: renderOrders,
   pending: renderPending,
   payments: renderPayments,
+  hisaab: renderHisaab,
+  reports: renderReports,
+  materials: renderMaterials,
+  recipes: renderRecipes,
   settings: renderSettings,
 };
 

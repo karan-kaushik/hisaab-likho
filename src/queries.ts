@@ -2,8 +2,22 @@
 // app/calculations.py. These gather rows and let money.ts do the money maths;
 // the screens only read the results.
 
-import { db, orderRows, type OrderRow } from "./db";
-import { pendingBucket, todayBounds, type PendingBucket } from "./dates";
+import { db, orderRows, type OrderRow, type Product } from "./db";
+import { pendingBucket, periodRange, todayBounds, type Period, type PendingBucket } from "./dates";
+import {
+  ingredientTallies,
+  isUnit,
+  mostProfitableHamper,
+  profitSummary,
+  totalSpend,
+  type HamperCandidate,
+  type HamperProfit,
+  type IngredientTally,
+  type ProfitSummary,
+  type PurchaseInput,
+  type RecipeLine,
+  type Unit,
+} from "./money";
 
 const MODE_LABELS: Record<string, string> = {
   upi: "UPI",
@@ -250,4 +264,159 @@ export async function balancesByCustomer(): Promise<Balances> {
   const items = [...byCustomer.values()].sort((a, b) => b.balance - a.balance);
   const total = items.reduce((sum, e) => sum + e.balance, 0);
   return { total, items };
+}
+
+// ---------------------------------------------------------------------------
+// Hisaab: reports, raw materials and recipes. Gather rows here; the arithmetic
+// (profit, unit conversion, costs, shopping list) lives in money.ts.
+// ---------------------------------------------------------------------------
+
+/** Every product that has a recipe, as money.ts hamper inputs at latest costs. */
+async function hamperCandidates(): Promise<HamperCandidate[]> {
+  const [products, recipes, ingredients] = await Promise.all([
+    db.products.toArray(),
+    db.recipes.toArray(),
+    db.ingredients.toArray(),
+  ]);
+  const ingredientById = new Map(ingredients.map((ing) => [ing.id!, ing]));
+
+  const candidates: HamperCandidate[] = [];
+  for (const product of products) {
+    const lines: RecipeLine[] = [];
+    for (const recipe of recipes) {
+      if (recipe.product_id !== product.id) continue;
+      const ing = ingredientById.get(recipe.ingredient_id);
+      if (!ing) continue;
+      lines.push({
+        quantity: recipe.quantity,
+        unit: recipe.unit,
+        ingredientUnit: ing.unit,
+        unitCost: ing.latest_unit_cost,
+      });
+    }
+    if (lines.length > 0) {
+      candidates.push({ productId: product.id!, name: product.name, price: product.price, lines });
+    }
+  }
+  return candidates;
+}
+
+export interface ReportData {
+  summary: ProfitSummary; // revenue, collected, pending, costs, profit for the period
+  hamper: HamperProfit | null; // most profitable hamper (not limited to the period)
+}
+
+/** The Reports screen's numbers for one period. */
+export async function reportData(period: Period, now: number = Date.now()): Promise<ReportData> {
+  const range = periodRange(period, now);
+  const inRange = (ms: number) => ms >= range.start && ms <= range.end;
+
+  const [orders, payments, purchases, expenses, hampers] = await Promise.all([
+    db.orders.toArray(),
+    db.payments.toArray(),
+    db.purchases.toArray(),
+    db.expenses.toArray(),
+    hamperCandidates(),
+  ]);
+
+  const periodOrders = orders.filter((o) => inRange(o.created_at));
+  const orderIds = new Set(periodOrders.map((o) => o.id!));
+
+  const summary = profitSummary({
+    orders: periodOrders.map((o) => ({
+      id: o.id!,
+      quantity: o.quantity,
+      unitPrice: o.unit_price,
+      status: o.status,
+    })),
+    payments: payments
+      .filter((p) => p.order_id != null && orderIds.has(p.order_id))
+      .map((p) => ({ orderId: p.order_id, direction: p.direction, amount: p.amount })),
+    purchases: purchases.filter((p) => inRange(p.created_at)).map((p) => ({ amount: p.amount })),
+    expenses: expenses
+      .filter((e) => inRange(e.created_at))
+      .map((e) => ({ amount: e.amount, category: e.category })),
+  });
+
+  return { summary, hamper: mostProfitableHamper(hampers) };
+}
+
+export interface SeasonMaterials {
+  totalSpend: number; // all purchases this season, matched or not
+  tallies: IngredientTally[]; // bought, used and left per ingredient, by name
+}
+
+/** This season's raw-material spend and each ingredient's bought, used and left. */
+export async function seasonMaterials(now: number = Date.now()): Promise<SeasonMaterials> {
+  const range = periodRange("season", now);
+  const inRange = (ms: number) => ms >= range.start && ms <= range.end;
+
+  const [ingredients, purchases, orders, recipes] = await Promise.all([
+    db.ingredients.toArray(),
+    db.purchases.toArray(),
+    db.orders.toArray(),
+    db.recipes.toArray(),
+  ]);
+
+  const seasonPurchases = purchases.filter((p) => inRange(p.created_at));
+  const purchaseInputs: PurchaseInput[] = [];
+  for (const p of seasonPurchases) {
+    const unit = p.unit;
+    if (p.ingredient_id != null && isUnit(unit)) {
+      purchaseInputs.push({ ingredientId: p.ingredient_id, quantity: p.quantity, unit });
+    }
+  }
+
+  const tallies = ingredientTallies(
+    ingredients.map((ing) => ({
+      id: ing.id!,
+      name: ing.name,
+      unit: ing.unit,
+      latestUnitCost: ing.latest_unit_cost,
+    })),
+    purchaseInputs,
+    orders
+      .filter((o) => inRange(o.created_at))
+      .map((o) => ({ productId: o.product_id, quantity: o.quantity, status: o.status })),
+    recipes.map((r) => ({
+      productId: r.product_id,
+      ingredientId: r.ingredient_id,
+      quantity: r.quantity,
+      unit: r.unit,
+    })),
+  );
+
+  tallies.sort((a, b) => a.name.localeCompare(b.name));
+  return { totalSpend: totalSpend(seasonPurchases), tallies };
+}
+
+/** Hamper types, oldest first, for the recipe screen's product picker. */
+export async function productList(): Promise<Product[]> {
+  return db.products.orderBy("created_at").toArray();
+}
+
+/** Ingredient names already known, for the recipe screen's suggestions. */
+export async function ingredientNames(): Promise<string[]> {
+  const ingredients = await db.ingredients.toArray();
+  return ingredients.map((ing) => ing.name).sort((a, b) => a.localeCompare(b));
+}
+
+export interface RecipeRowData {
+  name: string;
+  quantity: number;
+  unit: Unit;
+}
+
+/** The saved ingredient lines of one hamper's recipe. */
+export async function recipeFor(productId: number): Promise<RecipeRowData[]> {
+  const [recipes, ingredients] = await Promise.all([
+    db.recipes.where("product_id").equals(productId).toArray(),
+    db.ingredients.toArray(),
+  ]);
+  const nameById = new Map(ingredients.map((ing) => [ing.id!, ing.name]));
+  return recipes.map((r) => ({
+    name: nameById.get(r.ingredient_id) ?? "Ingredient",
+    quantity: r.quantity,
+    unit: r.unit,
+  }));
 }

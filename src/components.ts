@@ -5,6 +5,18 @@ import { el } from "./dom";
 import { formatDate } from "./dates";
 import { rupees, quantity } from "./format";
 import type { OrderRow } from "./db";
+import { UNITS, type Unit } from "./money";
+
+/** A unit picker (grams, kilograms, pieces) preset to `value`. */
+export function unitSelect(value: Unit, label: string): HTMLSelectElement {
+  const select = el("select", { class: "field-input", attrs: { "aria-label": label } });
+  for (const unit of UNITS) {
+    const option = el("option", { text: unit, attrs: { value: unit } });
+    option.selected = unit === value;
+    select.append(option);
+  }
+  return select;
+}
 
 export type Tone = "in" | "out" | "pending" | "neutral";
 
@@ -14,6 +26,60 @@ export function screen(title: string, children: (Node | null)[]): HTMLElement {
     el("h2", { class: "screen-title", text: title }),
     ...children,
   ]);
+}
+
+/**
+ * A section screen with a back button on top. `onBack` is called when it is
+ * tapped; the screens pass a navigate call to their parent.
+ */
+export function subScreen(
+  title: string,
+  backLabel: string,
+  onBack: () => void,
+  children: (Node | null)[],
+): HTMLElement {
+  const back = el("button", { class: "back-btn", type: "button", text: `← Back to ${backLabel}` });
+  back.addEventListener("click", onBack);
+  return screen(title, [el("div", { class: "back-row" }, [back]), ...children]);
+}
+
+/** A large tappable card that opens another section. */
+export function linkCard(title: string, subtitle: string, onOpen: () => void): HTMLElement {
+  const button = el("button", { class: "hub-card", type: "button" }, [
+    el("span", { class: "hub-title", text: title }),
+    el("span", { class: "hub-sub", text: subtitle }),
+  ]);
+  button.addEventListener("click", onOpen);
+  return button;
+}
+
+/** A label above a value, for small figure pairs. `tone` colours the value. */
+export function stat(label: string, value: string, tone = ""): HTMLElement {
+  return el("div", { class: "stat" }, [
+    el("span", { class: "stat-label", text: label }),
+    el("span", { class: `stat-value ${tone}`.trim(), text: value }),
+  ]);
+}
+
+/** A row of mutually exclusive buttons (segmented control). */
+export function segmented<T extends string>(
+  label: string,
+  options: { value: T; label: string }[],
+  active: T,
+  onPick: (value: T) => void,
+): HTMLElement {
+  const buttons = options.map((option) => {
+    const selected = option.value === active;
+    const button = el("button", {
+      class: `choice${selected ? " choice-active" : ""}`,
+      type: "button",
+      text: option.label,
+      attrs: { "aria-pressed": String(selected) },
+    });
+    button.addEventListener("click", () => onPick(option.value));
+    return button;
+  });
+  return el("div", { class: "choice-row", attrs: { role: "group", "aria-label": label } }, buttons);
 }
 
 /** A labelled card for a section of a screen. */

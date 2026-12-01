@@ -473,6 +473,7 @@ body {
 /* --- Settings ------------------------------------------------------------- */
 .choice-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .choice {
@@ -535,4 +536,272 @@ body {
 .nav-label {
   font-size: 0.75rem;
   font-weight: 600;
+}
+
+/* --- Hisaab: hub and section links ---------------------------------------- */
+.hub-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-height: 72px;
+  margin-bottom: 16px;
+  padding: 16px;
+  font: inherit;
+  text-align: left;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  cursor: pointer;
+}
+.hub-card:active {
+  transform: translateY(1px);
+}
+.hub-title {
+  color: var(--teal);
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+.hub-sub {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.back-row {
+  margin-bottom: 4px;
+}
+.back-btn {
+  min-height: var(--touch-min);
+  padding: 8px 12px;
+  margin-left: -12px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--teal);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.period-picker {
+  margin-bottom: 16px;
+}
+
+.status-ok {
+  margin: 0 0 16px;
+  color: var(--teal);
+  font-weight: 600;
+}
+
+/* --- Hisaab: reports ------------------------------------------------------ */
+.profit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: #ffffff;
+  background: var(--teal);
+  border-color: var(--teal);
+}
+.profit-label {
+  font-size: 0.95rem;
+  opacity: 0.9;
+}
+.profit-value {
+  font-size: 2rem;
+  font-weight: 700;
+}
+.profit-sub {
+  font-size: 0.95rem;
+  opacity: 0.9;
+}
+
+.bar-list,
+.ingredient-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.bar-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-weight: 600;
+}
+.bar-track {
+  height: 12px;
+  overflow: hidden;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+.bar-fill-revenue,
+.bar-fill-used {
+  background: var(--teal);
+}
+.bar-fill-cost {
+  background: var(--orange);
+}
+
+.pair-row {
+  display: flex;
+  gap: 16px;
+}
+.pair-row > .stat {
+  flex: 1;
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+}
+.stat-label {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.stat-value {
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+
+.hamper-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.hamper-name {
+  font-size: 1.15rem;
+  font-weight: 700;
+}
+.hamper-sub {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.hamper-profit {
+  font-weight: 700;
+}
+
+/* --- Hisaab: raw materials ------------------------------------------------ */
+.ingredient-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-row);
+}
+.ingredient-leftover {
+  background: var(--orange-tint);
+  border-color: var(--orange);
+}
+.ingredient-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ingredient-name {
+  font-weight: 700;
+}
+.ingredient-flag {
+  color: var(--orange);
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+.ingredient-figures {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.field-input {
+  width: 100%;
+  min-height: var(--touch-min);
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 1rem; /* 16px keeps iPhone Safari from zooming in */
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.field-input:focus {
+  outline: none;
+  border-color: var(--teal);
+  box-shadow: 0 0 0 3px rgba(14, 107, 90, 0.15);
+}
+
+.shop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.shop-row:first-child {
+  border-top: none;
+}
+.shop-main {
+  display: flex;
+  flex-direction: column;
+}
+.shop-sub {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.shop-cost {
+  font-weight: 700;
+  white-space: nowrap;
+}
+.shop-total {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+
+/* --- Hisaab: recipes ------------------------------------------------------ */
+.recipe-line {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-row);
+}
+.recipe-line .line-name {
+  grid-column: 1 / -1;
+}
+.line-remove {
+  grid-column: 1 / -1;
+  justify-self: start;
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  padding: 8px 12px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--orange);
+  background: none;
+  border: none;
+  cursor: pointer;
 }

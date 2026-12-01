@@ -70,6 +70,40 @@ export function pendingBucket(deliveryMs: number | null, now: number = Date.now(
   return "later";
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export type Period = "week" | "month" | "season";
+
+/** Monday 00:00 IST of the week an instant falls in. */
+function startOfWeekIST(ms: number): number {
+  const weekday = new Date(startOfDayIST(ms) + IST_OFFSET_MS).getUTCDay(); // 0 = Sunday
+  const daysSinceMonday = (weekday + 6) % 7;
+  return startOfDayIST(ms) - daysSinceMonday * DAY_MS;
+}
+
+/**
+ * The [start, end] instants of a report period, in IST:
+ *   week   — Monday to Sunday of this week
+ *   month  — the 1st to the last day of this month
+ *   season — the last 60 days, today included
+ */
+export function periodRange(period: Period, now: number = Date.now()): { start: number; end: number } {
+  if (period === "week") {
+    const start = startOfWeekIST(now);
+    return { start, end: start + 7 * DAY_MS - 1 };
+  }
+  if (period === "month") {
+    const { year, month } = istParts(now);
+    const start = Date.UTC(year, month, 1) - IST_OFFSET_MS;
+    const nextStart = Date.UTC(year, month + 1, 1) - IST_OFFSET_MS;
+    return { start, end: nextStart - 1 };
+  }
+  return {
+    start: startOfDayIST(now) - 59 * DAY_MS,
+    end: todayBounds(now).end,
+  };
+}
+
 const MONTHS = [
   "Jan", "Feb", "Mar", "Apr", "May", "Jun",
   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",

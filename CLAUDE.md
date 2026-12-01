@@ -88,6 +88,10 @@ The loop today: **type or speak → basic parse → store locally → show the l
   customer with their balance, each with Mark received (editable amount, Cash / UPI / Bank transfer, applied oldest-order-first in one transaction) and Remind on WhatsApp (share sheet or copy; no phone numbers stored, no WhatsApp API).
 - **Settings** (`src/screens/settings.ts`) — default input language (English or
   Hindi) saved in localStorage; it only sets the Home text box's `lang`.
+- **Hisaab** (`src/screens/hisaab.ts`) — hub on the Hisaab tab with two cards, Reports and Raw materials, each opening its section with a back button.
+- **Reports** (`src/screens/reports.ts`) — profit in a teal card for This week / This month / This season (last 60 days), money as bars, collected vs pending, and the most profitable hamper.
+- **Raw materials** (`src/screens/materials.ts`) — This season: material spend, bought / used / left per ingredient (orange when over 15% is left), and a purchase form that sets latest costs; Next season: growth buttons and a shopping list. Links to Recipes.
+- **Recipes** (`src/screens/recipes.ts`) — add hamper types (name and selling price) and each hamper's ingredients (name, quantity per hamper, grams / kilograms / pieces), saved to Dexie.
 
 ## Dev-only demo data
 

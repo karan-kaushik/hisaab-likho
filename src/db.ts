@@ -1,5 +1,14 @@
 import Dexie, { type Table, type Transaction } from "dexie";
-import { allocatePayment, orderAmounts, orderValue, type PayableOrder } from "./money";
+import {
+  allocatePayment,
+  baseUnitFor,
+  orderAmounts,
+  orderValue,
+  sameUnitFamily,
+  unitCostOf,
+  type PayableOrder,
+  type Unit,
+} from "./money";
 import type { ParsedOrder } from "./parse";
 
 // Local browser database (IndexedDB via Dexie). The tables mirror the Python
@@ -53,9 +62,9 @@ export interface Payment {
 export interface Ingredient {
   id?: number;
   name: string;
-  unit: string;
+  unit: Unit; // base unit the cost is stored in: kilograms or pieces
   category: string; // dry_fruits | chocolates | baked | packaging | other
-  latest_unit_cost: number;
+  latest_unit_cost: number; // cost per base unit, from the latest purchase
   created_at: number;
 }
 
@@ -63,7 +72,8 @@ export interface Recipe {
   id?: number;
   product_id: number;
   ingredient_id: number;
-  quantity: number; // per hamper, in the ingredient's unit
+  quantity: number; // per hamper, in `unit` (converted to the ingredient's unit on use)
+  unit: Unit;
 }
 
 export interface Purchase {
@@ -375,4 +385,118 @@ export async function orderRows(): Promise<OrderRow[]> {
   }
   // Newest-made first reads better on the lists.
   return rows.reverse();
+}
+
+// ---------------------------------------------------------------------------
+// Products, recipes and purchases (Hisaab). These validate and store only; the
+// cost arithmetic lives in money.ts.
+// ---------------------------------------------------------------------------
+
+/** Create a hamper type with its selling price. */
+export async function addProduct(name: string, price: number): Promise<number> {
+  const clean = name.trim();
+  if (!clean) throw new Error("Give the hamper a name.");
+  if (!Number.isFinite(price) || price <= 0) throw new Error("Enter a selling price above zero.");
+  return db.products.add({ name: clean, price, created_at: Date.now() });
+}
+
+export interface RecipeLineInput {
+  name: string;
+  quantity: number; // per hamper
+  unit: Unit;
+}
+
+/**
+ * Find an ingredient by name (case-insensitive), or create it if new. Throws if
+ * the unit measures something else than the ingredient already does.
+ */
+async function matchIngredient(name: string, unit: Unit): Promise<Ingredient> {
+  const key = name.trim().toLowerCase();
+  const all = await db.ingredients.toArray();
+  const existing = all.find((ing) => ing.name.trim().toLowerCase() === key);
+
+  if (existing) {
+    if (!sameUnitFamily(unit, existing.unit)) {
+      const hint = existing.unit === "pieces" ? "pieces" : "grams or kilograms";
+      throw new Error(`${existing.name} is counted in ${existing.unit}. Use ${hint} for it.`);
+    }
+    return existing;
+  }
+
+  const created: Ingredient = {
+    name: name.trim(),
+    unit: baseUnitFor(unit),
+    category: "other",
+    latest_unit_cost: 0, // set by the first purchase
+    created_at: Date.now(),
+  };
+  created.id = await db.ingredients.add(created);
+  return created;
+}
+
+/** Replace a hamper's recipe with the given ingredient lines. */
+export async function saveRecipe(productId: number, lines: RecipeLineInput[]): Promise<void> {
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const label = line.name.trim();
+    const key = label.toLowerCase();
+    if (!key) throw new Error("Every ingredient needs a name.");
+    if (!Number.isFinite(line.quantity) || line.quantity <= 0) {
+      throw new Error(`Enter a quantity above zero for ${label}.`);
+    }
+    if (seen.has(key)) throw new Error(`${label} is listed twice.`);
+    seen.add(key);
+  }
+
+  await db.transaction("rw", db.ingredients, db.recipes, async () => {
+    const rows: Recipe[] = [];
+    for (const line of lines) {
+      const ingredient = await matchIngredient(line.name, line.unit);
+      rows.push({
+        product_id: productId,
+        ingredient_id: ingredient.id!,
+        quantity: line.quantity,
+        unit: line.unit,
+      });
+    }
+    await db.recipes.where("product_id").equals(productId).delete();
+    await db.recipes.bulkAdd(rows);
+  });
+}
+
+export interface PurchaseInput {
+  item: string;
+  quantity: number;
+  unit: Unit;
+  amount: number; // total paid for this purchase
+}
+
+/**
+ * Record a raw-material purchase. The item is matched to an ingredient (created
+ * if new), and the ingredient's latest cost per base unit is set from it.
+ */
+export async function savePurchase(input: PurchaseInput): Promise<void> {
+  const item = input.item.trim();
+  if (!item) throw new Error("Name the item you bought.");
+  if (!Number.isFinite(input.quantity) || input.quantity <= 0) {
+    throw new Error("Enter a quantity above zero.");
+  }
+  if (!Number.isFinite(input.amount) || input.amount <= 0) {
+    throw new Error("Enter the amount paid, above zero.");
+  }
+
+  await db.transaction("rw", db.ingredients, db.purchases, async () => {
+    const ingredient = await matchIngredient(item, input.unit);
+    await db.ingredients.update(ingredient.id!, {
+      latest_unit_cost: unitCostOf(input.amount, input.quantity, input.unit),
+    });
+    await db.purchases.add({
+      item,
+      quantity: input.quantity,
+      unit: input.unit,
+      ingredient_id: ingredient.id!,
+      amount: input.amount,
+      created_at: Date.now(),
+    });
+  });
 }

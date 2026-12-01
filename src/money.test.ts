@@ -6,6 +6,8 @@ import {
   oldestUnpaidOrderId,
   profitSummary,
   allocatePayment,
+  convertQuantity,
+  mostProfitableHamper,
   type PayableOrder,
 } from "./money";
 
@@ -214,5 +216,63 @@ describe("profitSummary", () => {
     expect(summary.revenue).toBe(0);
     expect(summary.profit).toBe(-500);
     expect(summary.profitPct).toBe(0);
+  });
+});
+
+describe("convertQuantity", () => {
+  it("converts 500 grams to 0.5 kilograms", () => {
+    expect(convertQuantity(500, "grams", "kilograms")).toBe(0.5);
+  });
+
+  it("converts kilograms to grams", () => {
+    expect(convertQuantity(1.5, "kilograms", "grams")).toBe(1500);
+  });
+
+  it("keeps pieces as pieces", () => {
+    expect(convertQuantity(12, "pieces", "pieces")).toBe(12);
+  });
+
+  it("refuses to convert between mass and pieces", () => {
+    expect(() => convertQuantity(2, "grams", "pieces")).toThrow();
+  });
+});
+
+describe("mostProfitableHamper", () => {
+  const line = (quantity: number, unit: "grams" | "kilograms" | "pieces", unitCost: number) => ({
+    quantity,
+    unit,
+    ingredientUnit: unit === "pieces" ? ("pieces" as const) : ("kilograms" as const),
+    unitCost,
+  });
+
+  it("picks the hamper with the biggest selling price minus recipe cost", () => {
+    // Deluxe: price 1500, cost 500 g almonds @ 800/kg (400) + 2 pcs box @ 50 (100) = 500 -> profit 1000
+    // Mini:   price 800,  cost 250 g almonds @ 800/kg (200) + 1 pc box @ 50 (50)   = 250 -> profit 550
+    // Gift:   price 1200, cost 1 kg almonds @ 800/kg (800) + 1 pc box @ 50 (50)    = 850 -> profit 350
+    const best = mostProfitableHamper([
+      {
+        productId: 1,
+        name: "Deluxe",
+        price: 1500,
+        lines: [line(500, "grams", 800), line(2, "pieces", 50)],
+      },
+      {
+        productId: 2,
+        name: "Mini",
+        price: 800,
+        lines: [line(250, "grams", 800), line(1, "pieces", 50)],
+      },
+      {
+        productId: 3,
+        name: "Gift",
+        price: 1200,
+        lines: [line(1, "kilograms", 800), line(1, "pieces", 50)],
+      },
+    ]);
+    expect(best).toEqual({ productId: 1, name: "Deluxe", price: 1500, cost: 500, profit: 1000 });
+  });
+
+  it("returns null when there are no hampers", () => {
+    expect(mostProfitableHamper([])).toBeNull();
   });
 });
