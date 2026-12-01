@@ -139,7 +139,8 @@ describe("editing an order's price", () => {
     await editOrder(store, orderId, { quantity: 2, unitPrice: 2000 }); // total 4000, 1000 paid
     expect(await orderBalance(store, orderId)).toBe(3000);
 
-    const edit = (await tables.activity.toArray()).at(-1)!;
+    const activityRows = await tables.activity.toArray();
+    const edit = activityRows[activityRows.length - 1];
     expect(edit).toMatchObject({ record_type: "order", record_id: orderId, action: "edited" });
     expect(JSON.parse(edit.before as string)).toEqual({ unit_price: 1500 });
     expect(JSON.parse(edit.after as string)).toEqual({ unit_price: 2000 });
@@ -175,7 +176,8 @@ describe("deleting a payment", () => {
     expect(deletedRow).toMatchObject({ record_type: "payment", record_id: payment.id });
     expect(JSON.parse(deletedRow.before as string)).toMatchObject({ amount: 1000, order_id: orderId });
 
-    const balanceRow = (await tables.activity.toArray()).at(-1)!;
+    const balanceRows = await tables.activity.toArray();
+    const balanceRow = balanceRows[balanceRows.length - 1];
     expect(balanceRow).toMatchObject({ record_type: "order", record_id: orderId, action: "edited" });
     expect(JSON.parse(balanceRow.before as string)).toEqual({ balance: 2000 });
     expect(JSON.parse(balanceRow.after as string)).toEqual({ balance: 3000 });
