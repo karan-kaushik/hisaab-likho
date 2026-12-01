@@ -32,13 +32,7 @@ export async function seedDemoData(now: number = Date.now()): Promise<void> {
 
   await db.transaction(
     "rw",
-    db.customers,
-    db.products,
-    db.orders,
-    db.payments,
-    db.purchases,
-    db.expenses,
-    db.entries,
+    [db.customers, db.products, db.orders, db.payments, db.purchases, db.expenses, db.entries],
     async () => {
       const priya = (await db.customers.add({ name: "Priya", phone: null, created_at: now })) as number;
       const anil = (await db.customers.add({ name: "Anil", phone: null, created_at: now })) as number;
