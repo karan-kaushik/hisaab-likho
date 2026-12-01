@@ -6,7 +6,7 @@ import { db, orderRows, type OrderRow, type Product } from "./db";
 import { pendingBucket, periodRange, todayBounds, type Period, type PendingBucket } from "./dates";
 import {
   ingredientTallies,
-  isUnit,
+  isPurchaseUnit,
   mostProfitableHamper,
   profitSummary,
   totalSpend,
@@ -16,7 +16,6 @@ import {
   type ProfitSummary,
   type PurchaseInput,
   type RecipeLine,
-  type Unit,
 } from "./money";
 
 const MODE_LABELS: Record<string, string> = {
@@ -287,12 +286,7 @@ async function hamperCandidates(): Promise<HamperCandidate[]> {
       if (recipe.product_id !== product.id) continue;
       const ing = ingredientById.get(recipe.ingredient_id);
       if (!ing) continue;
-      lines.push({
-        quantity: recipe.quantity,
-        unit: recipe.unit,
-        ingredientUnit: ing.unit,
-        unitCost: ing.latest_unit_cost,
-      });
+      lines.push({ quantity: recipe.quantity, latestPieceCost: ing.latest_piece_cost });
     }
     if (lines.length > 0) {
       candidates.push({ productId: product.id!, name: product.name, price: product.price, lines });
@@ -362,7 +356,7 @@ export async function seasonMaterials(now: number = Date.now()): Promise<SeasonM
   const purchaseInputs: PurchaseInput[] = [];
   for (const p of seasonPurchases) {
     const unit = p.unit;
-    if (p.ingredient_id != null && isUnit(unit)) {
+    if (p.ingredient_id != null && isPurchaseUnit(unit)) {
       purchaseInputs.push({ ingredientId: p.ingredient_id, quantity: p.quantity, unit });
     }
   }
@@ -372,7 +366,8 @@ export async function seasonMaterials(now: number = Date.now()): Promise<SeasonM
       id: ing.id!,
       name: ing.name,
       unit: ing.unit,
-      latestUnitCost: ing.latest_unit_cost,
+      piecesPerKg: ing.pieces_per_kg,
+      latestPieceCost: ing.latest_piece_cost,
     })),
     purchaseInputs,
     orders
@@ -382,7 +377,6 @@ export async function seasonMaterials(now: number = Date.now()): Promise<SeasonM
       productId: r.product_id,
       ingredientId: r.ingredient_id,
       quantity: r.quantity,
-      unit: r.unit,
     })),
   );
 
@@ -403,8 +397,7 @@ export async function ingredientNames(): Promise<string[]> {
 
 export interface RecipeRowData {
   name: string;
-  quantity: number;
-  unit: Unit;
+  quantity: number; // pieces per hamper
 }
 
 /** The saved ingredient lines of one hamper's recipe. */
@@ -417,6 +410,5 @@ export async function recipeFor(productId: number): Promise<RecipeRowData[]> {
   return recipes.map((r) => ({
     name: nameById.get(r.ingredient_id) ?? "Ingredient",
     quantity: r.quantity,
-    unit: r.unit,
   }));
 }

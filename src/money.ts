@@ -243,65 +243,48 @@ export function profitSummary(input: ProfitInput): ProfitSummary {
 
 // ---------------------------------------------------------------------------
 // Units, ingredient costs and recipes (Hisaab: raw materials and hampers).
-// Mass is converted through grams; counts are pieces. An ingredient's cost is
-// stored per its base unit: kilograms for mass, pieces for count.
+// An ingredient is bought in kilograms or pieces. Every count the app works
+// with is in pieces: a kilogram purchase is turned into pieces with the
+// ingredient's factor (pieces per kilogram), and recipes are always in pieces.
 // ---------------------------------------------------------------------------
 
-export type Unit = "grams" | "kilograms" | "pieces";
+/** The unit an ingredient is bought in. */
+export type PurchaseUnit = "kilograms" | "pieces";
 
-export const UNITS: Unit[] = ["grams", "kilograms", "pieces"];
+export const PURCHASE_UNITS: PurchaseUnit[] = ["kilograms", "pieces"];
 
-// How many grams (for mass) or pieces (for count) one unit holds.
-const UNIT_FACTOR: Record<Unit, number> = { grams: 1, kilograms: 1000, pieces: 1 };
-const UNIT_FAMILY: Record<Unit, "mass" | "count"> = {
-  grams: "mass",
-  kilograms: "mass",
-  pieces: "count",
-};
-
-/** True when a stored string is one of the units we know. */
-export function isUnit(value: string | null | undefined): value is Unit {
-  return value === "grams" || value === "kilograms" || value === "pieces";
-}
-
-/** True when two units measure the same kind of thing (mass or count). */
-export function sameUnitFamily(a: Unit, b: Unit): boolean {
-  return UNIT_FAMILY[a] === UNIT_FAMILY[b];
-}
-
-/** The unit an ingredient is stored in: kilograms for mass, pieces for count. */
-export function baseUnitFor(unit: Unit): Unit {
-  return UNIT_FAMILY[unit] === "mass" ? "kilograms" : "pieces";
+/** True when a stored string is a purchase unit we know. */
+export function isPurchaseUnit(value: string | null | undefined): value is PurchaseUnit {
+  return value === "kilograms" || value === "pieces";
 }
 
 /**
- * Convert a quantity between two units of the same kind, e.g. 500 grams to
- * 0.5 kilograms. Throws when no conversion exists (grams to pieces).
+ * Pieces in a purchase. A piece count is used as it is. A kilogram count is
+ * multiplied by the ingredient's pieces per kilogram, and throws when that
+ * factor is missing, so a kilogram purchase is never counted without one.
  */
-export function convertQuantity(quantity: number, from: Unit, to: Unit): number {
-  if (!sameUnitFamily(from, to)) {
-    throw new Error(`Cannot convert ${from} to ${to}`);
+export function piecesBought(quantity: number, unit: PurchaseUnit, piecesPerKg: number | null): number {
+  if (unit === "pieces") return quantity;
+  if (piecesPerKg == null || piecesPerKg <= 0) {
+    throw new Error("How many pieces in one kilogram?");
   }
-  return (quantity * UNIT_FACTOR[from]) / UNIT_FACTOR[to];
+  return quantity * piecesPerKg;
 }
 
-/** Cost of one base unit (kg or piece) implied by a purchase. */
-export function unitCostOf(amount: number, quantity: number, unit: Unit): number {
-  const inBase = convertQuantity(quantity, unit, baseUnitFor(unit));
-  return inBase > 0 ? amount / inBase : 0;
+/** Cost of one piece: the purchase amount divided by the pieces bought. */
+export function costPerPiece(amount: number, pieces: number): number {
+  return pieces > 0 ? amount / pieces : 0;
 }
 
 /** One ingredient line of a hamper recipe, with the ingredient's latest cost. */
 export interface RecipeLine {
-  quantity: number; // per hamper, in `unit`
-  unit: Unit;
-  ingredientUnit: Unit; // the unit the ingredient's cost is stored in
-  unitCost: number; // latest cost per ingredientUnit
+  quantity: number; // pieces per hamper
+  latestPieceCost: number; // cost of one piece, from the latest purchase
 }
 
-/** Cost of one hamper's worth of one ingredient. */
+/** Cost of one hamper's worth of one ingredient: recipe pieces x cost per piece. */
 export function recipeLineCost(line: RecipeLine): number {
-  return convertQuantity(line.quantity, line.unit, line.ingredientUnit) * line.unitCost;
+  return line.quantity * line.latestPieceCost;
 }
 
 /** Recipe cost per hamper: the sum of its ingredient lines. */
@@ -364,14 +347,15 @@ export function totalSpend(purchases: { amount: number }[]): number {
 export interface IngredientInput {
   id: number;
   name: string;
-  unit: Unit; // base unit
-  latestUnitCost: number;
+  unit: PurchaseUnit | null; // null until the first purchase sets it
+  piecesPerKg: number | null; // factor; only used for kilogram ingredients
+  latestPieceCost: number;
 }
 
 export interface PurchaseInput {
   ingredientId: number | null;
   quantity: number;
-  unit: Unit;
+  unit: PurchaseUnit;
 }
 
 export interface OrderInput {
@@ -383,8 +367,7 @@ export interface OrderInput {
 export interface RecipeInput {
   productId: number;
   ingredientId: number;
-  quantity: number; // per hamper
-  unit: Unit;
+  quantity: number; // pieces per hamper
 }
 
 // Leftover above this share of what was bought is flagged in orange.
@@ -393,18 +376,19 @@ export const LEFTOVER_ALERT_SHARE = 0.15;
 export interface IngredientTally {
   ingredientId: number;
   name: string;
-  unit: Unit; // base unit
-  latestUnitCost: number;
-  bought: number; // in the base unit
-  used: number; // order quantity x recipe quantity, in the base unit
-  left: number; // bought minus used
+  purchaseUnit: PurchaseUnit | null;
+  piecesPerKg: number | null;
+  latestPieceCost: number;
+  bought: number; // pieces
+  used: number; // pieces: order quantity x recipe pieces per hamper
+  left: number; // bought minus used, in pieces
   usedPct: number; // 0 to 100, for the progress bar
   overstocked: boolean; // more than LEFTOVER_ALERT_SHARE left over
 }
 
 /**
- * Bought, used and left for each ingredient. Cancelled orders are skipped.
- * Purchases and recipe lines are converted into the ingredient's base unit.
+ * Bought, used and left for each ingredient, all in pieces. Cancelled orders are
+ * skipped. A kilogram purchase only counts once its ingredient has a factor.
  */
 export function ingredientTallies(
   ingredients: IngredientInput[],
@@ -418,19 +402,18 @@ export function ingredientTallies(
 
   for (const purchase of purchases) {
     const ing = purchase.ingredientId != null ? byId.get(purchase.ingredientId) : undefined;
-    if (!ing || !sameUnitFamily(purchase.unit, ing.unit)) continue;
-    const qty = convertQuantity(purchase.quantity, purchase.unit, ing.unit);
-    bought.set(ing.id, (bought.get(ing.id) || 0) + qty);
+    if (!ing || ing.unit !== purchase.unit) continue;
+    if (purchase.unit === "kilograms" && ing.piecesPerKg == null) continue;
+    const pieces = piecesBought(purchase.quantity, purchase.unit, ing.piecesPerKg);
+    bought.set(ing.id, (bought.get(ing.id) || 0) + pieces);
   }
 
   for (const order of orders) {
     if (order.status === "cancelled" || order.productId == null) continue;
     for (const recipe of recipes) {
       if (recipe.productId !== order.productId) continue;
-      const ing = byId.get(recipe.ingredientId);
-      if (!ing || !sameUnitFamily(recipe.unit, ing.unit)) continue;
-      const perHamper = convertQuantity(recipe.quantity, recipe.unit, ing.unit);
-      used.set(ing.id, (used.get(ing.id) || 0) + order.quantity * perHamper);
+      if (!byId.has(recipe.ingredientId)) continue;
+      used.set(recipe.ingredientId, (used.get(recipe.ingredientId) || 0) + order.quantity * recipe.quantity);
     }
   }
 
@@ -441,8 +424,9 @@ export function ingredientTallies(
     return {
       ingredientId: ing.id,
       name: ing.name,
-      unit: ing.unit,
-      latestUnitCost: ing.latestUnitCost,
+      purchaseUnit: ing.unit,
+      piecesPerKg: ing.piecesPerKg,
+      latestPieceCost: ing.latestPieceCost,
       bought: boughtQty,
       used: usedQty,
       left,
@@ -460,10 +444,9 @@ export function growthFactor(growthPercent: number): number {
 export interface ShoppingRow {
   ingredientId: number;
   name: string;
-  unit: Unit;
-  needed: number; // used x growth, minus what is left (never below zero)
-  unitCost: number; // latest cost per unit
-  estimatedCost: number; // needed x latest unit cost
+  needed: number; // pieces: used x growth, minus what is left (never below zero)
+  pieceCost: number; // latest cost of one piece
+  estimatedCost: number; // needed x cost per piece
 }
 
 export interface ShoppingList {
@@ -471,7 +454,7 @@ export interface ShoppingList {
   total: number;
 }
 
-/** What to buy next season: used x growth minus left, costed at the latest unit cost. */
+/** What to buy next season: used x growth minus left, costed per piece. */
 export function shoppingList(tallies: IngredientTally[], growthPercent: number): ShoppingList {
   const factor = growthFactor(growthPercent);
   const rows = tallies.map((tally) => {
@@ -479,10 +462,9 @@ export function shoppingList(tallies: IngredientTally[], growthPercent: number):
     return {
       ingredientId: tally.ingredientId,
       name: tally.name,
-      unit: tally.unit,
       needed,
-      unitCost: tally.latestUnitCost,
-      estimatedCost: needed * tally.latestUnitCost,
+      pieceCost: tally.latestPieceCost,
+      estimatedCost: needed * tally.latestPieceCost,
     };
   });
   const total = rows.reduce((sum, row) => sum + row.estimatedCost, 0);

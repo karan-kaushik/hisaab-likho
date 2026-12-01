@@ -1,13 +1,12 @@
 // Recipes: pick a hamper type (or add one), then list the ingredients it uses
-// per hamper, each with a quantity and a unit. Costs come from purchases, not
-// from anything typed here.
+// per hamper, each as a number of pieces. Costs come from purchases, not from
+// anything typed here.
 
 import { el } from "../dom";
-import { card, emptyState, segmented, subScreen, unitSelect } from "../components";
+import { card, emptyState, segmented, subScreen } from "../components";
 import { rupees } from "../format";
 import { addProduct, saveRecipe, type Product, type RecipeLineInput } from "../db";
 import { ingredientNames, productList, recipeFor, type RecipeRowData } from "../queries";
-import type { Unit } from "../money";
 import type { ScreenContext } from "../nav";
 
 // The chosen hamper survives re-renders while the app is open.
@@ -80,7 +79,6 @@ async function editorCard(product: Product, names: string[], ctx: ScreenContext)
     const inputs: RecipeLineInput[] = lines.map((line) => ({
       name: line.nameInput.value,
       quantity: Number(line.quantityInput.value),
-      unit: line.unitSelect.value as Unit, // the select only offers valid units
     }));
     saveButton.disabled = true;
     try {
@@ -101,7 +99,7 @@ async function editorCard(product: Product, names: string[], ctx: ScreenContext)
 
   return card([
     el("h3", { class: "card-title", text: `Ingredients for ${product.name}` }),
-    el("p", { class: "note", text: "Quantities are for one hamper. Costs come from your purchases." }),
+    el("p", { class: "note", text: "Quantities are pieces for one hamper. Costs come from your purchases." }),
     datalist,
     linesBox,
     addButton,
@@ -114,10 +112,9 @@ interface LineFields {
   element: HTMLElement;
   nameInput: HTMLInputElement;
   quantityInput: HTMLInputElement;
-  unitSelect: HTMLSelectElement;
 }
 
-/** One ingredient row: name, quantity per hamper, unit and a remove button. */
+/** One ingredient row: name, pieces per hamper and a remove button. */
 function lineFields(row: RecipeRowData | undefined, onRemove: () => void): LineFields {
   const nameInput = el("input", {
     class: "field-input line-name",
@@ -137,19 +134,17 @@ function lineFields(row: RecipeRowData | undefined, onRemove: () => void): LineF
       inputmode: "decimal",
       min: "0",
       step: "any",
-      placeholder: "Quantity",
-      "aria-label": "Quantity per hamper",
+      placeholder: "Pieces per hamper",
+      "aria-label": "Pieces per hamper",
     },
   });
   if (row) quantityInput.value = String(row.quantity);
 
-  const unit = unitSelect(row?.unit ?? "grams", "Unit");
-
   const remove = el("button", { class: "line-remove", type: "button", text: "Remove" });
   remove.addEventListener("click", onRemove);
 
-  const element = el("div", { class: "recipe-line" }, [nameInput, quantityInput, unit, remove]);
-  return { element, nameInput, quantityInput, unitSelect: unit };
+  const element = el("div", { class: "recipe-line" }, [nameInput, quantityInput, remove]);
+  return { element, nameInput, quantityInput };
 }
 
 /** Add a hamper type with its selling price. */

@@ -24,7 +24,7 @@ export function withUnit(q: number, unit: string): string {
   return `${quantity(rounded)} ${SHORT_UNITS[unit] ?? unit}`;
 }
 
-/** A unit price, e.g. (800, "kilograms") -> "₹800/kg". */
-export function perUnit(amount: number, unit: string): string {
-  return `${rupees(amount)}/${SHORT_UNITS[unit] ?? unit}`;
+/** Rupees with paise, e.g. 37.5 -> "₹37.50". Used for the cost of one piece. */
+export function rupeesWithPaise(amount: number): string {
+  return "₹" + amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }

@@ -1,5 +1,6 @@
-// Raw materials: this season's spend and each ingredient's bought, used and left,
-// with a purchase form. Next season shows growth choices and a shopping list.
+// Raw materials: this season's spend and each ingredient's bought, used and left
+// (all in pieces), with its pieces-per-kilogram factor and a purchase form. Next
+// season shows growth choices and a shopping list.
 // Arithmetic is in money.ts (reached through queries.ts); this file lays it out.
 
 import { el } from "../dom";
@@ -12,10 +13,10 @@ import {
   subScreen,
   unitSelect,
 } from "../components";
-import { perUnit, rupees, withUnit } from "../format";
-import { savePurchase } from "../db";
+import { quantity, rupees, rupeesWithPaise, withUnit } from "../format";
+import { FactorNeededError, savePurchase, setPiecesPerKg } from "../db";
 import { seasonMaterials } from "../queries";
-import { shoppingList, type IngredientTally, type ShoppingRow, type Unit } from "../money";
+import { shoppingList, type IngredientTally, type PurchaseUnit, type ShoppingRow } from "../money";
 import type { ScreenContext } from "../nav";
 
 type View = "season" | "next";
@@ -33,9 +34,10 @@ const GROWTH: { value: string; label: string }[] = [
   { value: "30", label: "Plus 30%" },
 ];
 
-// The chosen view and growth survive re-renders while the app is open.
+// The chosen view, growth and open factor editor survive re-renders while the app is open.
 let view: View = "season";
 let growth = 0;
+let editingId: number | null = null;
 
 export async function render(ctx: ScreenContext): Promise<HTMLElement> {
   const { totalSpend, tallies } = await seasonMaterials();
@@ -47,7 +49,7 @@ export async function render(ctx: ScreenContext): Promise<HTMLElement> {
     }),
   ]);
 
-  const recipesLink = linkCard("Recipes", "Ingredients used in each hamper", () =>
+  const recipesLink = linkCard("Recipes", "Pieces of each ingredient in a hamper", () =>
     ctx.navigate("recipes"),
   );
 
@@ -69,19 +71,19 @@ function seasonBody(ctx: ScreenContext, totalSpend: number, tallies: IngredientT
     ],
     "owed-card",
   );
-  return [spendCard, ingredientCard(tallies), purchaseCard(ctx, tallies)];
+  return [spendCard, ingredientCard(ctx, tallies), purchaseCard(ctx, tallies)];
 }
 
-/** Each ingredient: bought, used and left, with a progress bar for used. */
-function ingredientCard(tallies: IngredientTally[]): HTMLElement {
+/** Each ingredient: its factor, bought, used and left in pieces, with a progress bar for used. */
+function ingredientCard(ctx: ScreenContext, tallies: IngredientTally[]): HTMLElement {
   const title = el("h3", { class: "card-title", text: "Ingredients" });
   if (tallies.length === 0) {
     return card([title, emptyState("No ingredients yet. Record a purchase below to start.")]);
   }
-  return card([title, el("ul", { class: "ingredient-list" }, tallies.map(ingredientRow))]);
+  return card([title, el("ul", { class: "ingredient-list" }, tallies.map((tally) => ingredientRow(tally, ctx)))]);
 }
 
-function ingredientRow(tally: IngredientTally): HTMLElement {
+function ingredientRow(tally: IngredientTally, ctx: ScreenContext): HTMLElement {
   const flag = tally.overstocked
     ? el("span", { class: "ingredient-flag", text: "Over 15% left over" })
     : null;
@@ -91,10 +93,11 @@ function ingredientRow(tally: IngredientTally): HTMLElement {
       el("span", { class: "ingredient-name", text: tally.name }),
       flag,
     ]),
+    factorBlock(tally, ctx),
     el("div", { class: "ingredient-figures" }, [
-      stat("Bought", withUnit(tally.bought, tally.unit)),
-      stat("Used", withUnit(tally.used, tally.unit)),
-      stat("Left", withUnit(tally.left, tally.unit), tally.overstocked ? "tone-pending" : ""),
+      stat("Bought", withUnit(tally.bought, "pieces")),
+      stat("Used", withUnit(tally.used, "pieces")),
+      stat("Left", withUnit(tally.left, "pieces"), tally.overstocked ? "tone-pending" : ""),
     ]),
     el(
       "div",
@@ -107,7 +110,88 @@ function ingredientRow(tally: IngredientTally): HTMLElement {
   ]);
 }
 
-/** Record a purchase: matched to an ingredient by name, which sets its latest cost. */
+/**
+ * The factor line under an ingredient's name: "24 pieces per kg" for kilogram
+ * ingredients, with an Edit button that opens the editor inline. Nothing is shown
+ * for an ingredient that has not been bought yet.
+ */
+function factorBlock(tally: IngredientTally, ctx: ScreenContext): HTMLElement | null {
+  if (tally.purchaseUnit === "pieces") {
+    return el("p", { class: "factor-text", text: "Bought in pieces" });
+  }
+  if (tally.purchaseUnit !== "kilograms") return null;
+
+  const label =
+    tally.piecesPerKg == null
+      ? el("span", { class: "factor-missing", text: "Pieces per kg not set yet" })
+      : el("span", { class: "factor-text", text: `${quantity(tally.piecesPerKg)} pieces per kg` });
+
+  const edit = el("button", {
+    class: "factor-btn",
+    type: "button",
+    text: tally.piecesPerKg == null ? "Set" : "Edit",
+  });
+  edit.addEventListener("click", () => {
+    editingId = tally.ingredientId;
+    ctx.reload();
+  });
+
+  const row = el("div", { class: "factor-row" }, [label, edit]);
+  return el("div", { class: "factor-block" }, [
+    row,
+    editingId === tally.ingredientId ? factorEditor(tally, ctx) : null,
+  ]);
+}
+
+/** Inline editor for one ingredient's pieces per kilogram. */
+function factorEditor(tally: IngredientTally, ctx: ScreenContext): HTMLElement {
+  const input = el("input", {
+    class: "field-input",
+    type: "number",
+    attrs: {
+      inputmode: "decimal",
+      min: "0",
+      step: "any",
+      placeholder: "Pieces in one kilogram",
+      "aria-label": `Pieces in one kilogram of ${tally.name}`,
+    },
+  });
+  if (tally.piecesPerKg != null) input.value = String(tally.piecesPerKg);
+
+  const status = el("p", { class: "owe-status", attrs: { role: "status" } });
+  const save = el("button", { class: "action-btn", type: "button", text: "Save factor" });
+  save.addEventListener("click", async () => {
+    save.disabled = true;
+    try {
+      await setPiecesPerKg(tally.ingredientId, Number(input.value));
+      editingId = null;
+      ctx.reload();
+    } catch (err) {
+      status.textContent = err instanceof Error ? err.message : "Could not save the factor.";
+      save.disabled = false;
+    }
+  });
+
+  const cancel = el("button", { class: "action-btn action-btn-outline", type: "button", text: "Cancel" });
+  cancel.addEventListener("click", () => {
+    editingId = null;
+    ctx.reload();
+  });
+
+  return el("div", { class: "form-stack factor-editor" }, [
+    el("p", { class: "factor-question", text: "How many pieces in one kilogram?" }),
+    input,
+    status,
+    save,
+    cancel,
+  ]);
+}
+
+/**
+ * Record a purchase: matched to an ingredient by name, which sets its latest cost
+ * per piece. A kilogram purchase for an ingredient with no factor asks how many
+ * pieces are in one kilogram, and nothing is saved until that is answered.
+ */
 function purchaseCard(ctx: ScreenContext, tallies: IngredientTally[]): HTMLElement {
   const datalist = el(
     "datalist",
@@ -134,41 +218,70 @@ function purchaseCard(ctx: ScreenContext, tallies: IngredientTally[]): HTMLEleme
     type: "number",
     attrs: { inputmode: "decimal", min: "0", step: "any", placeholder: "Amount paid (₹)", "aria-label": "Amount paid" },
   });
+
+  const factorInput = el("input", {
+    class: "field-input",
+    type: "number",
+    attrs: {
+      inputmode: "decimal",
+      min: "0",
+      step: "any",
+      placeholder: "Pieces in one kilogram",
+      "aria-label": "How many pieces in one kilogram",
+    },
+  });
+  const factorRow = el("div", { class: "form-stack", attrs: { hidden: "" } }, [
+    el("p", { class: "factor-question", text: "How many pieces in one kilogram?" }),
+    factorInput,
+  ]);
+  unit.addEventListener("change", () => {
+    if (unit.value !== "kilograms") factorRow.hidden = true;
+  });
+
   const status = el("p", { class: "owe-status", attrs: { role: "status" } });
   const saveButton = el("button", { class: "action-btn", type: "button", text: "Save purchase" });
 
   saveButton.addEventListener("click", async () => {
     saveButton.disabled = true;
+    const factorAsked = !factorRow.hidden && unit.value === "kilograms";
     try {
       await savePurchase({
         item: itemInput.value,
         quantity: Number(quantityInput.value),
-        unit: unit.value as Unit, // the select only offers valid units
+        unit: unit.value as PurchaseUnit, // the select only offers valid units
         amount: Number(amountInput.value),
+        piecesPerKg: factorAsked ? Number(factorInput.value) : null,
       });
       ctx.reload();
     } catch (err) {
-      status.textContent = err instanceof Error ? err.message : "Could not save the purchase.";
+      if (err instanceof FactorNeededError) {
+        factorRow.hidden = false;
+        factorInput.focus();
+        status.textContent = "Answer the question above to save this purchase.";
+      } else {
+        status.textContent = err instanceof Error ? err.message : "Could not save the purchase.";
+      }
       saveButton.disabled = false;
     }
   });
 
   return card([
     el("h3", { class: "card-title", text: "Record a purchase" }),
-    el("p", { class: "note", text: "Each purchase sets the latest cost for its ingredient." }),
+    el("p", { class: "note", text: "Each purchase sets the latest cost per piece for its ingredient." }),
     el("div", { class: "form-stack" }, [
       datalist,
       itemInput,
       quantityInput,
       unit,
       amountInput,
+      factorRow,
       status,
       saveButton,
     ]),
   ]);
 }
 
-/** Next season: pick growth, then the amount to buy and its estimated cost. */
+/** Next season: pick growth, then the pieces to buy and their estimated cost. */
 function nextSeasonBody(ctx: ScreenContext, tallies: IngredientTally[]): HTMLElement[] {
   const growthPicker = el("div", { class: "period-picker" }, [
     segmented("Planned growth", GROWTH, String(growth), (value) => {
@@ -206,7 +319,10 @@ function shoppingRow(row: ShoppingRow): HTMLElement {
   return el("li", { class: "shop-row" }, [
     el("div", { class: "shop-main" }, [
       el("span", { class: "ingredient-name", text: row.name }),
-      el("span", { class: "shop-sub", text: `${withUnit(row.needed, row.unit)} at ${perUnit(row.unitCost, row.unit)}` }),
+      el("span", {
+        class: "shop-sub",
+        text: `${withUnit(row.needed, "pieces")} at ${rupeesWithPaise(row.pieceCost)} per piece`,
+      }),
     ]),
     el("span", { class: "shop-cost tone-out", text: rupees(row.estimatedCost) }),
   ]);

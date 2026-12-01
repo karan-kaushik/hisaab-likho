@@ -6,7 +6,10 @@ import {
   oldestUnpaidOrderId,
   profitSummary,
   allocatePayment,
-  convertQuantity,
+  piecesBought,
+  costPerPiece,
+  recipeCost,
+  ingredientTallies,
   mostProfitableHamper,
   type PayableOrder,
 } from "./money";
@@ -219,55 +222,69 @@ describe("profitSummary", () => {
   });
 });
 
-describe("convertQuantity", () => {
-  it("converts 500 grams to 0.5 kilograms", () => {
-    expect(convertQuantity(500, "grams", "kilograms")).toBe(0.5);
+describe("piecesBought", () => {
+  it("turns 2 kilograms into 48 pieces at 24 pieces per kilogram", () => {
+    expect(piecesBought(2, "kilograms", 24)).toBe(48);
   });
 
-  it("converts kilograms to grams", () => {
-    expect(convertQuantity(1.5, "kilograms", "grams")).toBe(1500);
+  it("keeps a piece count as it is, with no factor needed", () => {
+    expect(piecesBought(12, "pieces", null)).toBe(12);
   });
 
-  it("keeps pieces as pieces", () => {
-    expect(convertQuantity(12, "pieces", "pieces")).toBe(12);
+  it("blocks a kilogram purchase with no factor until one is given", () => {
+    expect(() => piecesBought(2, "kilograms", null)).toThrow("How many pieces in one kilogram?");
+    expect(() => piecesBought(2, "kilograms", 0)).toThrow();
+    expect(piecesBought(2, "kilograms", 24)).toBe(48);
+  });
+});
+
+describe("cost per piece and recipe cost", () => {
+  it("costs 2 kilograms at ₹1,800 with 24 pieces per kilogram at ₹37.50 per piece", () => {
+    const pieces = piecesBought(2, "kilograms", 24);
+    expect(pieces).toBe(48);
+    expect(costPerPiece(1800, pieces)).toBe(37.5);
   });
 
-  it("refuses to convert between mass and pieces", () => {
-    expect(() => convertQuantity(2, "grams", "pieces")).toThrow();
+  it("costs a recipe of 2 pieces at ₹75 per hamper", () => {
+    expect(recipeCost([{ quantity: 2, latestPieceCost: 37.5 }])).toBe(75);
+  });
+});
+
+describe("ingredientTallies", () => {
+  it("counts kilogram purchases in pieces and uses the recipe pieces", () => {
+    const [almonds] = ingredientTallies(
+      [{ id: 1, name: "Almonds", unit: "kilograms", piecesPerKg: 24, latestPieceCost: 37.5 }],
+      [{ ingredientId: 1, quantity: 2, unit: "kilograms" }],
+      [{ productId: 10, quantity: 5, status: "pending" }],
+      [{ productId: 10, ingredientId: 1, quantity: 2 }],
+    );
+    expect(almonds.bought).toBe(48);
+    expect(almonds.used).toBe(10);
+    expect(almonds.left).toBe(38);
+  });
+
+  it("leaves out a kilogram purchase while its ingredient has no factor", () => {
+    const [almonds] = ingredientTallies(
+      [{ id: 1, name: "Almonds", unit: "kilograms", piecesPerKg: null, latestPieceCost: 0 }],
+      [{ ingredientId: 1, quantity: 2, unit: "kilograms" }],
+      [],
+      [],
+    );
+    expect(almonds.bought).toBe(0);
   });
 });
 
 describe("mostProfitableHamper", () => {
-  const line = (quantity: number, unit: "grams" | "kilograms" | "pieces", unitCost: number) => ({
-    quantity,
-    unit,
-    ingredientUnit: unit === "pieces" ? ("pieces" as const) : ("kilograms" as const),
-    unitCost,
-  });
+  const line = (quantity: number, latestPieceCost: number) => ({ quantity, latestPieceCost });
 
   it("picks the hamper with the biggest selling price minus recipe cost", () => {
-    // Deluxe: price 1500, cost 500 g almonds @ 800/kg (400) + 2 pcs box @ 50 (100) = 500 -> profit 1000
-    // Mini:   price 800,  cost 250 g almonds @ 800/kg (200) + 1 pc box @ 50 (50)   = 250 -> profit 550
-    // Gift:   price 1200, cost 1 kg almonds @ 800/kg (800) + 1 pc box @ 50 (50)    = 850 -> profit 350
+    // Deluxe: price 1500, cost 10 almonds @ 40 (400) + 2 box @ 50 (100) = 500 -> profit 1000
+    // Mini:   price 800,  cost 5 almonds @ 40 (200) + 1 box @ 50 (50)    = 250 -> profit 550
+    // Gift:   price 1200, cost 20 almonds @ 40 (800) + 1 box @ 50 (50)   = 850 -> profit 350
     const best = mostProfitableHamper([
-      {
-        productId: 1,
-        name: "Deluxe",
-        price: 1500,
-        lines: [line(500, "grams", 800), line(2, "pieces", 50)],
-      },
-      {
-        productId: 2,
-        name: "Mini",
-        price: 800,
-        lines: [line(250, "grams", 800), line(1, "pieces", 50)],
-      },
-      {
-        productId: 3,
-        name: "Gift",
-        price: 1200,
-        lines: [line(1, "kilograms", 800), line(1, "pieces", 50)],
-      },
+      { productId: 1, name: "Deluxe", price: 1500, lines: [line(10, 40), line(2, 50)] },
+      { productId: 2, name: "Mini", price: 800, lines: [line(5, 40), line(1, 50)] },
+      { productId: 3, name: "Gift", price: 1200, lines: [line(20, 40), line(1, 50)] },
     ]);
     expect(best).toEqual({ productId: 1, name: "Deluxe", price: 1500, cost: 500, profit: 1000 });
   });

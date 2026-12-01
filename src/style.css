@@ -724,6 +724,47 @@ body {
   gap: 8px;
 }
 
+/* Pieces per kilogram, shown under each ingredient name */
+.factor-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.factor-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.factor-text {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.factor-missing {
+  color: var(--orange);
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+.factor-btn {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  padding: 8px 14px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--teal);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.factor-question {
+  font-weight: 700;
+}
+.factor-editor {
+  padding-top: 4px;
+}
+
 .form-stack {
   display: flex;
   flex-direction: column;
