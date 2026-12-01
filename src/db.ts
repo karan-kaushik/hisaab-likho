@@ -1,11 +1,12 @@
 import Dexie, { type Table, type Transaction } from "dexie";
 import {
   allocatePayment,
-  costPerPiece,
+  costPerCountedUnit,
+  countedQuantity,
   isPurchaseUnit,
   orderAmounts,
   orderValue,
-  piecesBought,
+  type CountUnit,
   type PayableOrder,
   type PurchaseUnit,
 } from "./money";
@@ -17,7 +18,7 @@ import type { ParsedOrder } from "./parse";
 // stored as epoch milliseconds (numbers) rather than Python datetimes.
 
 // Bump this when the table shapes change; Dexie runs the matching .upgrade().
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export interface Customer {
   id?: number;
@@ -63,9 +64,10 @@ export interface Ingredient {
   id?: number;
   name: string;
   unit: PurchaseUnit | null; // bought in kilograms or pieces; null until the first purchase
-  pieces_per_kg: number | null; // factor, for kilogram ingredients only
+  counted_in: CountUnit | null; // grams or pieces, set by how it is packed; null until known
+  pieces_per_kg: number | null; // factor, for kilograms packed as pieces only
   category: string; // dry_fruits | chocolates | baked | packaging | other
-  latest_piece_cost: number; // cost of one piece, from the latest purchase
+  latest_unit_cost: number; // cost of one counting unit (gram or piece), from the latest purchase
   created_at: number;
 }
 
@@ -73,7 +75,8 @@ export interface Recipe {
   id?: number;
   product_id: number;
   ingredient_id: number;
-  quantity: number; // pieces per hamper
+  quantity: number; // per hamper, in the ingredient's counting unit
+  unit: CountUnit;
 }
 
 export interface Purchase {
@@ -129,7 +132,11 @@ class HisaabDatabase extends Dexie {
 
     // v3 — ingredients gain a pieces-per-kilogram factor and a per-piece cost.
     // No index changes, so the stores are the same as v2.
-    this.version(SCHEMA_VERSION).stores(STORES_V2).upgrade(migrateV2ToV3);
+    this.version(3).stores(STORES_V2).upgrade(migrateV2ToV3);
+
+    // v4 — ingredients say whether they are counted in grams or pieces; recipe
+    // lines carry their unit. No index changes.
+    this.version(SCHEMA_VERSION).stores(STORES_V2).upgrade(migrateV3ToV4);
   }
 }
 
@@ -227,11 +234,22 @@ async function migrateV2ToV3(tx: Transaction): Promise<void> {
     created_at: number;
   }
 
+  // The v3 shape, as this step leaves it (v4 renames and adds fields after it).
+  interface V3Ingredient {
+    id?: number;
+    name: string;
+    unit: PurchaseUnit | null;
+    pieces_per_kg: number | null;
+    category: string;
+    latest_piece_cost: number;
+    created_at: number;
+  }
+
   const ingredients = tx.table("ingredients");
   const legacyIngredients = (await ingredients.toArray()) as LegacyIngredient[];
   for (const old of legacyIngredients) {
     const isPieces = old.unit === "pieces";
-    const migrated: Ingredient = {
+    const migrated: V3Ingredient = {
       id: old.id,
       name: old.name,
       unit: isPieces ? "pieces" : "kilograms",
@@ -248,6 +266,68 @@ async function migrateV2ToV3(tx: Transaction): Promise<void> {
   for (const old of legacyPurchases) {
     if (old.unit === "grams") {
       await purchases.put({ ...old, quantity: old.quantity / 1000, unit: "kilograms" });
+    }
+  }
+}
+
+// v3 -> v4. An ingredient is counted in pieces if it is bought in pieces or has
+// a factor; otherwise it is not known yet and its next kilogram purchase asks how
+// it is packed. The per-piece cost becomes a cost per counting unit. Recipe lines
+// get a unit: kilogram lines become grams (x1000), gram lines stay grams, and
+// lines saved before units existed are pieces. An ingredient with no counting
+// unit takes its first recipe's unit. A recipe whose unit disagrees with its
+// ingredient is kept as it is.
+async function migrateV3ToV4(tx: Transaction): Promise<void> {
+  interface V3Ingredient {
+    id?: number;
+    name: string;
+    unit: PurchaseUnit | null;
+    pieces_per_kg: number | null;
+    category: string;
+    latest_piece_cost: number;
+    created_at: number;
+  }
+  interface LegacyRecipe {
+    id?: number;
+    product_id: number;
+    ingredient_id: number;
+    quantity: number;
+    unit?: string;
+  }
+
+  const ingredients = tx.table("ingredients");
+  const counted = new Map<number, CountUnit | null>();
+  for (const old of (await ingredients.toArray()) as V3Ingredient[]) {
+    const countedIn: CountUnit | null = old.unit === "pieces" || old.pieces_per_kg != null ? "pieces" : null;
+    counted.set(old.id!, countedIn);
+    const migrated: Ingredient = {
+      id: old.id,
+      name: old.name,
+      unit: old.unit,
+      counted_in: countedIn,
+      pieces_per_kg: old.pieces_per_kg,
+      category: old.category,
+      latest_unit_cost: old.latest_piece_cost,
+      created_at: old.created_at,
+    };
+    await ingredients.put(migrated);
+  }
+
+  const recipes = tx.table("recipes");
+  for (const old of (await recipes.toArray()) as LegacyRecipe[]) {
+    let quantity = old.quantity;
+    let unit: CountUnit = "pieces";
+    if (old.unit === "kilograms") {
+      quantity = old.quantity * 1000;
+      unit = "grams";
+    } else if (old.unit === "grams") {
+      unit = "grams";
+    }
+    await recipes.put({ ...old, quantity, unit });
+
+    if (counted.get(old.ingredient_id) == null) {
+      counted.set(old.ingredient_id, unit);
+      await ingredients.update(old.ingredient_id, { counted_in: unit });
     }
   }
 }
@@ -456,12 +536,13 @@ export async function addProduct(name: string, price: number): Promise<number> {
 
 export interface RecipeLineInput {
   name: string;
-  quantity: number; // pieces per hamper
+  quantity: number; // per hamper, in unit
+  unit: CountUnit;
 }
 
 /**
  * Find an ingredient by name (case-insensitive), or create it if new. A new
- * ingredient has no purchase unit yet; its first purchase sets one.
+ * ingredient is not bought or packed yet; its first purchase or recipe sets that.
  */
 async function findOrCreateIngredient(name: string): Promise<Ingredient> {
   const key = name.trim().toLowerCase();
@@ -472,16 +553,17 @@ async function findOrCreateIngredient(name: string): Promise<Ingredient> {
   const created: Ingredient = {
     name: name.trim(),
     unit: null,
+    counted_in: null,
     pieces_per_kg: null,
     category: "other",
-    latest_piece_cost: 0, // set by the first purchase
+    latest_unit_cost: 0, // set by the first purchase
     created_at: Date.now(),
   };
   created.id = await db.ingredients.add(created);
   return created;
 }
 
-/** Replace a hamper's recipe with the given ingredient lines, in pieces. */
+/** Replace a hamper's recipe with the given ingredient lines. */
 export async function saveRecipe(productId: number, lines: RecipeLineInput[]): Promise<void> {
   const seen = new Set<string>();
   for (const line of lines) {
@@ -489,7 +571,7 @@ export async function saveRecipe(productId: number, lines: RecipeLineInput[]): P
     const key = label.toLowerCase();
     if (!key) throw new Error("Every ingredient needs a name.");
     if (!Number.isFinite(line.quantity) || line.quantity <= 0) {
-      throw new Error(`Enter a number of pieces above zero for ${label}.`);
+      throw new Error(`Enter a quantity above zero for ${label}.`);
     }
     if (seen.has(key)) throw new Error(`${label} is listed twice.`);
     seen.add(key);
@@ -499,10 +581,16 @@ export async function saveRecipe(productId: number, lines: RecipeLineInput[]): P
     const rows: Recipe[] = [];
     for (const line of lines) {
       const ingredient = await findOrCreateIngredient(line.name);
+      if (ingredient.counted_in == null) {
+        await db.ingredients.update(ingredient.id!, { counted_in: line.unit });
+      } else if (ingredient.counted_in !== line.unit) {
+        throw new Error(`${ingredient.name} is counted in ${ingredient.counted_in}. Use ${ingredient.counted_in} for it.`);
+      }
       rows.push({
         product_id: productId,
         ingredient_id: ingredient.id!,
         quantity: line.quantity,
+        unit: line.unit,
       });
     }
     await db.recipes.where("product_id").equals(productId).delete();
@@ -510,30 +598,39 @@ export async function saveRecipe(productId: number, lines: RecipeLineInput[]): P
   });
 }
 
+/** The question a purchase needs answered before it can be saved. */
+export type PurchaseQuestion = "packed_in" | "pieces_per_kg";
+
+/**
+ * Thrown when a purchase needs an answer first. Nothing is saved, so the caller
+ * can ask the question and save again. "packed_in": is a kilogram bought for the
+ * first time packed in grams or in pieces? "pieces_per_kg": how many pieces are
+ * in one kilogram of a kilogram packed as pieces?
+ */
+export class PurchaseQuestionError extends Error {
+  readonly question: PurchaseQuestion;
+
+  constructor(question: PurchaseQuestion) {
+    super(question === "packed_in" ? "How is it packed?" : "How many pieces in one kilogram?");
+    this.name = "PurchaseQuestionError";
+    this.question = question;
+  }
+}
+
 export interface PurchaseInput {
   item: string;
   quantity: number;
   unit: PurchaseUnit;
   amount: number; // total paid for this purchase
-  piecesPerKg?: number | null; // the answer to "How many pieces in one kilogram?", if it was asked
-}
-
-/**
- * Thrown when a kilogram purchase arrives for an ingredient with no factor yet.
- * Nothing is saved, so the caller can ask the question and try again.
- */
-export class FactorNeededError extends Error {
-  constructor() {
-    super("How many pieces in one kilogram?");
-    this.name = "FactorNeededError";
-  }
+  packedIn?: CountUnit | null; // answer to "How is it packed?", if it was asked
+  piecesPerKg?: number | null; // answer to "How many pieces in one kilogram?", if it was asked
 }
 
 /**
  * Record a raw-material purchase. The item is matched to an ingredient (created
- * if new). A kilogram purchase needs the ingredient's factor: if it has none,
- * the factor given with the purchase is saved, or FactorNeededError is thrown
- * and nothing is written.
+ * if new). Pieces are counted in pieces. A kilogram is counted in grams or pieces
+ * as the ingredient is packed, and a kilogram packed as pieces needs its factor.
+ * Missing answers throw PurchaseQuestionError and nothing is written.
  */
 export async function savePurchase(input: PurchaseInput): Promise<void> {
   const item = input.item.trim();
@@ -557,14 +654,31 @@ export async function savePurchase(input: PurchaseInput): Promise<void> {
       throw new Error(`${ingredient.name} is bought in ${ingredient.unit}. Use ${ingredient.unit} for it.`);
     }
 
-    const factor = input.unit === "kilograms" ? (ingredient.pieces_per_kg ?? givenFactor) : null;
-    if (input.unit === "kilograms" && factor == null) throw new FactorNeededError();
+    let counted: CountUnit;
+    if (input.unit === "pieces") {
+      counted = "pieces";
+    } else if (ingredient.counted_in != null) {
+      counted = ingredient.counted_in;
+    } else {
+      if (input.packedIn == null) throw new PurchaseQuestionError("packed_in");
+      counted = input.packedIn;
+    }
+    if (ingredient.counted_in != null && ingredient.counted_in !== counted) {
+      throw new Error(`${ingredient.name} is counted in ${ingredient.counted_in}. Buy it in ${ingredient.unit} for it.`);
+    }
 
-    const pieces = piecesBought(input.quantity, input.unit, factor);
+    const factor =
+      input.unit === "kilograms" && counted === "pieces" ? (ingredient.pieces_per_kg ?? givenFactor) : null;
+    if (input.unit === "kilograms" && counted === "pieces" && factor == null) {
+      throw new PurchaseQuestionError("pieces_per_kg");
+    }
+
+    const countedQty = countedQuantity(input.quantity, input.unit, counted, factor);
     await db.ingredients.update(ingredient.id!, {
       unit: input.unit,
+      counted_in: counted,
       pieces_per_kg: factor,
-      latest_piece_cost: costPerPiece(input.amount, pieces),
+      latest_unit_cost: costPerCountedUnit(input.amount, countedQty),
     });
     await db.purchases.add({
       item,
@@ -578,9 +692,9 @@ export async function savePurchase(input: PurchaseInput): Promise<void> {
 }
 
 /**
- * Set or change a kilogram ingredient's pieces per kilogram. The latest cost per
- * piece is worked out again from its latest purchase, so the cost follows the
- * new factor.
+ * Set or change the pieces per kilogram of an ingredient that is bought in
+ * kilograms and packed as pieces. The latest cost per piece is worked out again
+ * from its latest purchase, so the cost follows the new factor.
  */
 export async function setPiecesPerKg(ingredientId: number, piecesPerKg: number): Promise<void> {
   if (!Number.isFinite(piecesPerKg) || piecesPerKg <= 0) {
@@ -590,19 +704,21 @@ export async function setPiecesPerKg(ingredientId: number, piecesPerKg: number):
   await db.transaction("rw", db.ingredients, db.purchases, async () => {
     const ingredient = await db.ingredients.get(ingredientId);
     if (!ingredient) throw new Error("That ingredient was not found.");
-    if (ingredient.unit !== "kilograms") throw new Error(`${ingredient.name} is not bought by weight.`);
+    if (ingredient.unit !== "kilograms" || ingredient.counted_in !== "pieces") {
+      throw new Error(`${ingredient.name} is not packed as pieces, so it has no factor.`);
+    }
 
     const purchases = await db.purchases.where("ingredient_id").equals(ingredientId).sortBy("created_at");
     const latest = purchases[purchases.length - 1];
-    let latestPieceCost = ingredient.latest_piece_cost;
+    let latestUnitCost = ingredient.latest_unit_cost;
     if (latest && isPurchaseUnit(latest.unit)) {
-      const pieces = piecesBought(latest.quantity, latest.unit, piecesPerKg);
-      latestPieceCost = costPerPiece(latest.amount, pieces);
+      const pieces = countedQuantity(latest.quantity, latest.unit, "pieces", piecesPerKg);
+      latestUnitCost = costPerCountedUnit(latest.amount, pieces);
     }
 
     await db.ingredients.update(ingredientId, {
       pieces_per_kg: piecesPerKg,
-      latest_piece_cost: latestPieceCost,
+      latest_unit_cost: latestUnitCost,
     });
   });
 }

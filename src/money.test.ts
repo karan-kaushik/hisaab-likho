@@ -6,8 +6,8 @@ import {
   oldestUnpaidOrderId,
   profitSummary,
   allocatePayment,
-  piecesBought,
-  costPerPiece,
+  countedQuantity,
+  costPerCountedUnit,
   recipeCost,
   ingredientTallies,
   mostProfitableHamper,
@@ -222,60 +222,86 @@ describe("profitSummary", () => {
   });
 });
 
-describe("piecesBought", () => {
+describe("countedQuantity", () => {
   it("turns 2 kilograms into 48 pieces at 24 pieces per kilogram", () => {
-    expect(piecesBought(2, "kilograms", 24)).toBe(48);
+    expect(countedQuantity(2, "kilograms", "pieces", 24)).toBe(48);
   });
 
-  it("keeps a piece count as it is, with no factor needed", () => {
-    expect(piecesBought(12, "pieces", null)).toBe(12);
+  it("turns 2 kilograms into 2000 grams, with no factor needed", () => {
+    expect(countedQuantity(2, "kilograms", "grams", null)).toBe(2000);
   });
 
-  it("blocks a kilogram purchase with no factor until one is given", () => {
-    expect(() => piecesBought(2, "kilograms", null)).toThrow("How many pieces in one kilogram?");
-    expect(() => piecesBought(2, "kilograms", 0)).toThrow();
-    expect(piecesBought(2, "kilograms", 24)).toBe(48);
+  it("keeps a piece count as it is", () => {
+    expect(countedQuantity(12, "pieces", "pieces", null)).toBe(12);
+  });
+
+  it("blocks a kilogram packed as pieces with no factor until one is given", () => {
+    expect(() => countedQuantity(2, "kilograms", "pieces", null)).toThrow("How many pieces in one kilogram?");
+    expect(() => countedQuantity(2, "kilograms", "pieces", 0)).toThrow();
+    expect(countedQuantity(2, "kilograms", "pieces", 24)).toBe(48);
+  });
+
+  it("refuses pieces packed as grams", () => {
+    expect(() => countedQuantity(2, "pieces", "grams", null)).toThrow();
   });
 });
 
-describe("cost per piece and recipe cost", () => {
+describe("cost per counted unit and recipe cost", () => {
   it("costs 2 kilograms at ₹1,800 with 24 pieces per kilogram at ₹37.50 per piece", () => {
-    const pieces = piecesBought(2, "kilograms", 24);
+    const pieces = countedQuantity(2, "kilograms", "pieces", 24);
     expect(pieces).toBe(48);
-    expect(costPerPiece(1800, pieces)).toBe(37.5);
+    expect(costPerCountedUnit(1800, pieces)).toBe(37.5);
   });
 
   it("costs a recipe of 2 pieces at ₹75 per hamper", () => {
-    expect(recipeCost([{ quantity: 2, latestPieceCost: 37.5 }])).toBe(75);
+    expect(recipeCost([{ quantity: 2, latestUnitCost: 37.5 }])).toBe(75);
+  });
+
+  it("costs 2 kilograms at ₹1,800 as grams at ₹0.90 per gram, so 100 g is ₹90", () => {
+    const grams = countedQuantity(2, "kilograms", "grams", null);
+    expect(costPerCountedUnit(1800, grams)).toBeCloseTo(0.9);
+    expect(recipeCost([{ quantity: 100, latestUnitCost: 0.9 }])).toBeCloseTo(90);
   });
 });
 
 describe("ingredientTallies", () => {
-  it("counts kilogram purchases in pieces and uses the recipe pieces", () => {
-    const [almonds] = ingredientTallies(
-      [{ id: 1, name: "Almonds", unit: "kilograms", piecesPerKg: 24, latestPieceCost: 37.5 }],
+  it("counts kilogram purchases packed as pieces in pieces, using the recipe pieces", () => {
+    const [chocolate] = ingredientTallies(
+      [{ id: 1, name: "Chocolate", unit: "kilograms", countedIn: "pieces", piecesPerKg: 24, latestUnitCost: 37.5 }],
       [{ ingredientId: 1, quantity: 2, unit: "kilograms" }],
       [{ productId: 10, quantity: 5, status: "pending" }],
       [{ productId: 10, ingredientId: 1, quantity: 2 }],
     );
-    expect(almonds.bought).toBe(48);
-    expect(almonds.used).toBe(10);
-    expect(almonds.left).toBe(38);
+    expect(chocolate.bought).toBe(48);
+    expect(chocolate.used).toBe(10);
+    expect(chocolate.left).toBe(38);
   });
 
-  it("leaves out a kilogram purchase while its ingredient has no factor", () => {
+  it("counts kilogram purchases packed as grams in grams", () => {
     const [almonds] = ingredientTallies(
-      [{ id: 1, name: "Almonds", unit: "kilograms", piecesPerKg: null, latestPieceCost: 0 }],
+      [{ id: 2, name: "Almonds", unit: "kilograms", countedIn: "grams", piecesPerKg: null, latestUnitCost: 0.9 }],
+      [{ ingredientId: 2, quantity: 2, unit: "kilograms" }],
+      [{ productId: 10, quantity: 5, status: "pending" }],
+      [{ productId: 10, ingredientId: 2, quantity: 100 }],
+    );
+    expect(almonds.bought).toBe(2000);
+    expect(almonds.used).toBe(500);
+    expect(almonds.left).toBe(1500);
+  });
+
+  it("leaves out a kilogram packed as pieces while it has no factor", () => {
+    const [chocolate] = ingredientTallies(
+      [{ id: 1, name: "Chocolate", unit: "kilograms", countedIn: "pieces", piecesPerKg: null, latestUnitCost: 0 }],
       [{ ingredientId: 1, quantity: 2, unit: "kilograms" }],
       [],
       [],
     );
-    expect(almonds.bought).toBe(0);
+    expect(chocolate.bought).toBe(0);
   });
 });
 
 describe("mostProfitableHamper", () => {
-  const line = (quantity: number, latestPieceCost: number) => ({ quantity, latestPieceCost });
+  const line = (quantity: number, latestUnitCost: number) => ({ quantity, latestUnitCost });
 
   it("picks the hamper with the biggest selling price minus recipe cost", () => {
     // Deluxe: price 1500, cost 10 almonds @ 40 (400) + 2 box @ 50 (100) = 500 -> profit 1000

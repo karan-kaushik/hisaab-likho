@@ -31,7 +31,7 @@ The loop today: **type or speak → basic parse → store locally → show the l
 - **All** money maths lives in plain, pure functions in `src/money.ts` — no
   framework, no AI, no network. Pure functions so they are trivial to test.
 - Keep arithmetic out of the UI and out of storage code.
-- Raw materials are bought in kilograms or pieces but counted in pieces: a kilogram purchase converts with the ingredient's pieces-per-kg factor, which is asked before the first kilogram purchase is saved.
+- Raw materials are bought in kilograms or pieces and counted in grams (kilograms packed in grams) or pieces (packed as pieces, converted with the ingredient's pieces-per-kg factor, asked before the purchase is saved).
 
 ### UI language
 - All user-facing text is **English only**: titles, labels, placeholders,

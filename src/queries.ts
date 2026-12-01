@@ -8,6 +8,7 @@ import {
   ingredientTallies,
   isPurchaseUnit,
   mostProfitableHamper,
+  type CountUnit,
   profitSummary,
   totalSpend,
   type HamperCandidate,
@@ -286,7 +287,7 @@ async function hamperCandidates(): Promise<HamperCandidate[]> {
       if (recipe.product_id !== product.id) continue;
       const ing = ingredientById.get(recipe.ingredient_id);
       if (!ing) continue;
-      lines.push({ quantity: recipe.quantity, latestPieceCost: ing.latest_piece_cost });
+      lines.push({ quantity: recipe.quantity, latestUnitCost: ing.latest_unit_cost });
     }
     if (lines.length > 0) {
       candidates.push({ productId: product.id!, name: product.name, price: product.price, lines });
@@ -366,8 +367,9 @@ export async function seasonMaterials(now: number = Date.now()): Promise<SeasonM
       id: ing.id!,
       name: ing.name,
       unit: ing.unit,
+      countedIn: ing.counted_in,
       piecesPerKg: ing.pieces_per_kg,
-      latestPieceCost: ing.latest_piece_cost,
+      latestUnitCost: ing.latest_unit_cost,
     })),
     purchaseInputs,
     orders
@@ -397,7 +399,8 @@ export async function ingredientNames(): Promise<string[]> {
 
 export interface RecipeRowData {
   name: string;
-  quantity: number; // pieces per hamper
+  quantity: number; // per hamper, in unit
+  unit: CountUnit;
 }
 
 /** The saved ingredient lines of one hamper's recipe. */
@@ -410,5 +413,6 @@ export async function recipeFor(productId: number): Promise<RecipeRowData[]> {
   return recipes.map((r) => ({
     name: nameById.get(r.ingredient_id) ?? "Ingredient",
     quantity: r.quantity,
+    unit: r.unit,
   }));
 }

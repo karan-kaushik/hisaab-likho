@@ -5,12 +5,10 @@ import { el } from "./dom";
 import { formatDate } from "./dates";
 import { rupees, quantity } from "./format";
 import type { OrderRow } from "./db";
-import { PURCHASE_UNITS, type PurchaseUnit } from "./money";
-
-/** A purchase unit picker (kilograms or pieces) preset to `value`. */
-export function unitSelect(value: PurchaseUnit, label: string): HTMLSelectElement {
+/** A unit picker over `units`, preset to `value`. */
+export function unitSelect<T extends string>(value: T, units: readonly T[], label: string): HTMLSelectElement {
   const select = el("select", { class: "field-input", attrs: { "aria-label": label } });
-  for (const unit of PURCHASE_UNITS) {
+  for (const unit of units) {
     const option = el("option", { text: unit, attrs: { value: unit } });
     option.selected = unit === value;
     select.append(option);

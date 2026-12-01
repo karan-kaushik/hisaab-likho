@@ -24,7 +24,16 @@ export function withUnit(q: number, unit: string): string {
   return `${quantity(rounded)} ${SHORT_UNITS[unit] ?? unit}`;
 }
 
-/** Rupees with paise, e.g. 37.5 -> "₹37.50". Used for the cost of one piece. */
+/** Rupees with paise, e.g. 37.5 -> "₹37.50". Used for unit rates. */
 export function rupeesWithPaise(amount: number): string {
   return "₹" + amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/**
+ * The cost of one counting unit as a readable rate. Grams are shown per kilogram
+ * (0.9 per gram -> "₹900.00 per kg"); pieces per piece.
+ */
+export function costRate(costPerUnit: number, unit: string): string {
+  if (unit === "grams") return `${rupeesWithPaise(costPerUnit * 1000)} per kg`;
+  return `${rupeesWithPaise(costPerUnit)} per piece`;
 }
