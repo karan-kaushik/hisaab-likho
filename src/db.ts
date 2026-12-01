@@ -63,7 +63,7 @@ export interface Payment {
 export interface Ingredient {
   id?: number;
   name: string;
-  unit: PurchaseUnit | null; // bought in kilograms or pieces; null until the first purchase
+  unit: PurchaseUnit | null; // unit of the latest purchase (kilograms or pieces); null until one is saved
   counted_in: CountUnit | null; // grams or pieces, set by how it is packed; null until known
   pieces_per_kg: number | null; // factor, for kilograms packed as pieces only
   category: string; // dry_fruits | chocolates | baked | packaging | other
@@ -647,12 +647,9 @@ export async function savePurchase(input: PurchaseInput): Promise<void> {
   }
 
   await db.transaction("rw", db.ingredients, db.purchases, async () => {
+    // The purchase unit is the unit of this purchase; it does not lock the ingredient.
+    // How the ingredient is packed (counted_in) is what decides the rest.
     const ingredient = await findOrCreateIngredient(item);
-    if (ingredient.unit == null) {
-      ingredient.unit = input.unit;
-    } else if (ingredient.unit !== input.unit) {
-      throw new Error(`${ingredient.name} is bought in ${ingredient.unit}. Use ${ingredient.unit} for it.`);
-    }
 
     let counted: CountUnit;
     if (input.unit === "pieces") {
@@ -664,7 +661,7 @@ export async function savePurchase(input: PurchaseInput): Promise<void> {
       counted = input.packedIn;
     }
     if (ingredient.counted_in != null && ingredient.counted_in !== counted) {
-      throw new Error(`${ingredient.name} is counted in ${ingredient.counted_in}. Buy it in ${ingredient.unit} for it.`);
+      throw new Error(`${ingredient.name} is packed in ${ingredient.counted_in}, so it cannot be bought in ${input.unit}.`);
     }
 
     const factor =
@@ -704,14 +701,14 @@ export async function setPiecesPerKg(ingredientId: number, piecesPerKg: number):
   await db.transaction("rw", db.ingredients, db.purchases, async () => {
     const ingredient = await db.ingredients.get(ingredientId);
     if (!ingredient) throw new Error("That ingredient was not found.");
-    if (ingredient.unit !== "kilograms" || ingredient.counted_in !== "pieces") {
+    if (ingredient.counted_in !== "pieces") {
       throw new Error(`${ingredient.name} is not packed as pieces, so it has no factor.`);
     }
 
     const purchases = await db.purchases.where("ingredient_id").equals(ingredientId).sortBy("created_at");
     const latest = purchases[purchases.length - 1];
     let latestUnitCost = ingredient.latest_unit_cost;
-    if (latest && isPurchaseUnit(latest.unit)) {
+    if (latest && latest.unit === "kilograms") {
       const pieces = countedQuantity(latest.quantity, latest.unit, "pieces", piecesPerKg);
       latestUnitCost = costPerCountedUnit(latest.amount, pieces);
     }

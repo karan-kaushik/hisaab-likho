@@ -277,6 +277,18 @@ describe("ingredientTallies", () => {
     expect(chocolate.left).toBe(38);
   });
 
+  it("counts a kilogram purchase even when the ingredient's stored unit is pieces", () => {
+    // Chocolate was first saved with a piece unit from a recipe; a kilogram
+    // purchase packed as pieces must still count.
+    const [chocolate] = ingredientTallies(
+      [{ id: 1, name: "Chocolates", unit: "pieces", countedIn: "pieces", piecesPerKg: 24, latestUnitCost: 37.5 }],
+      [{ ingredientId: 1, quantity: 2, unit: "kilograms" }],
+      [],
+      [],
+    );
+    expect(chocolate.bought).toBe(48);
+  });
+
   it("counts kilogram purchases packed as grams in grams", () => {
     const [almonds] = ingredientTallies(
       [{ id: 2, name: "Almonds", unit: "kilograms", countedIn: "grams", piecesPerKg: null, latestUnitCost: 0.9 }],

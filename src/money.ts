@@ -372,7 +372,7 @@ export function totalSpend(purchases: { amount: number }[]): number {
 export interface IngredientInput {
   id: number;
   name: string;
-  unit: PurchaseUnit | null; // null until the first purchase sets it
+  unit: PurchaseUnit | null; // unit of the latest purchase; informational, does not limit purchases
   countedIn: CountUnit | null; // null until it is packed (a purchase or recipe sets it)
   piecesPerKg: number | null; // factor; only for kilograms packed as pieces
   latestUnitCost: number; // cost of one counting unit, from the latest purchase
@@ -430,7 +430,7 @@ export function ingredientTallies(
 
   for (const purchase of purchases) {
     const ing = purchase.ingredientId != null ? byId.get(purchase.ingredientId) : undefined;
-    if (!ing || ing.unit !== purchase.unit || ing.countedIn == null) continue;
+    if (!ing || ing.countedIn == null) continue;
     if (!countUnitsFor(purchase.unit).includes(ing.countedIn)) continue;
     if (purchase.unit === "kilograms" && ing.countedIn === "pieces" && ing.piecesPerKg == null) continue;
     const qty = countedQuantity(purchase.quantity, purchase.unit, ing.countedIn, ing.piecesPerKg);

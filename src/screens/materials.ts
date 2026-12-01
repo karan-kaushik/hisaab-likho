@@ -125,15 +125,14 @@ function ingredientRow(tally: IngredientTally, ctx: ScreenContext): HTMLElement 
  * the editor inline. Nothing is shown for an ingredient with no purchase yet.
  */
 function packingBlock(tally: IngredientTally, ctx: ScreenContext): HTMLElement | null {
-  if (tally.purchaseUnit === "pieces") {
-    return el("p", { class: "factor-text", text: "Bought in pieces" });
-  }
-  if (tally.purchaseUnit !== "kilograms") return null;
-  if (tally.countedIn === "grams") {
-    return el("p", { class: "factor-text", text: "Bought in kilograms, packed in grams" });
-  }
   if (tally.countedIn == null) {
-    return el("p", { class: "factor-text", text: "Packing not set yet" });
+    return tally.purchaseUnit ? el("p", { class: "factor-text", text: "Packing not set yet" }) : null;
+  }
+  if (tally.countedIn === "grams") {
+    return el("p", { class: "factor-text", text: "Packed in grams" });
+  }
+  if (tally.purchaseUnit !== "kilograms") {
+    return el("p", { class: "factor-text", text: "Packed in pieces" });
   }
 
   const label =
