@@ -4,14 +4,15 @@
 import { el } from "../dom";
 import { screen, card, orderCard, emptyState } from "../components";
 import { pendingGroups } from "../queries";
-import { markDelivered } from "../db";
+import { dexieStore } from "../db";
+import { markDelivered } from "../ledger";
 import type { ScreenContext } from "../nav";
 
 export async function render(ctx: ScreenContext): Promise<HTMLElement> {
   const groups = await pendingGroups();
 
   async function onMarkDelivered(orderId: number): Promise<void> {
-    await markDelivered(orderId);
+    await markDelivered(dexieStore, orderId);
     ctx.reload();
   }
 

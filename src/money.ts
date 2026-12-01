@@ -96,6 +96,11 @@ export function orderAmounts(
   };
 }
 
+/** Total of a list of payment amounts (money received against one order). */
+export function amountPaid(payments: { amount: number }[]): number {
+  return payments.reduce((sum, payment) => sum + payment.amount, 0);
+}
+
 /**
  * A minimal view of an order, enough to decide which one a payment lands on.
  * The amount still owing is orderValue(quantity, unitPrice) - paid.

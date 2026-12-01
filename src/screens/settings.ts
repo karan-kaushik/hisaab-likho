@@ -3,7 +3,7 @@
 // phone keyboard starts in the right language — the app's UI stays English.
 
 import { el } from "../dom";
-import { screen, card } from "../components";
+import { screen, card, linkCard } from "../components";
 import { getInputLanguage, setInputLanguage, type InputLanguage } from "../prefs";
 import type { ScreenContext } from "../nav";
 
@@ -38,5 +38,11 @@ export async function render(ctx: ScreenContext): Promise<HTMLElement> {
     el("div", { class: "choice-row" }, options),
   ]);
 
-  return screen("Settings", [languageCard]);
+  const historyCard = linkCard(
+    "Activity history",
+    "Every change to orders, payments, purchases, recipes, hamper types, expenses and ingredients",
+    () => ctx.navigate("history"),
+  );
+
+  return screen("Settings", [languageCard, historyCard]);
 }

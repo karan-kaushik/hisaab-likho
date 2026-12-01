@@ -1,15 +1,6 @@
 import Dexie, { type Table, type Transaction } from "dexie";
-import {
-  allocatePayment,
-  costPerCountedUnit,
-  countedQuantity,
-  orderAmounts,
-  orderValue,
-  type CountUnit,
-  type PayableOrder,
-  type PurchaseUnit,
-} from "./money";
-import type { ParsedOrder } from "./parse";
+import { orderAmounts, orderValue, type CountUnit, type PurchaseUnit } from "./money";
+import type { ActivityRow } from "./activity";
 
 // Local browser database (IndexedDB via Dexie). The tables mirror the Python
 // SQLModel models on the `hackathon` branch (app/models.py) — same field names
@@ -17,7 +8,7 @@ import type { ParsedOrder } from "./parse";
 // stored as epoch milliseconds (numbers) rather than Python datetimes.
 
 // Bump this when the table shapes change; Dexie runs the matching .upgrade().
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export interface Customer {
   id?: number;
@@ -117,6 +108,7 @@ class HisaabDatabase extends Dexie {
   purchases!: Table<Purchase, number>;
   expenses!: Table<Expense, number>;
   entries!: Table<Entry, number>;
+  activity!: Table<ActivityRow, number>;
 
   constructor() {
     super("hisaab-likho");
@@ -138,7 +130,11 @@ class HisaabDatabase extends Dexie {
     this.version(4).stores(STORES_V2).upgrade(migrateV3ToV4);
 
     // v5 — no change to the table shapes. Kept so databases already on v5 still open.
-    this.version(SCHEMA_VERSION).stores(STORES_V2);
+    this.version(5).stores(STORES_V2);
+
+    // v6 — the activity log: one row per created, edited or deleted record.
+    // No upgrade step; the table starts empty.
+    this.version(SCHEMA_VERSION).stores(STORES_V6);
   }
 }
 
@@ -153,6 +149,12 @@ const STORES_V2 = {
   purchases: "++id, ingredient_id, created_at",
   expenses: "++id, category, created_at",
   entries: "++id, created_at",
+};
+
+// The v6 layout: the v2 tables plus the activity log.
+const STORES_V6 = {
+  ...STORES_V2,
+  activity: "++id, created_at, record_type",
 };
 
 // Carry any v1 spike rows into the v2 shape: each old order becomes a customer
@@ -337,122 +339,36 @@ async function migrateV3ToV4(tx: Transaction): Promise<void> {
 export const db = new HisaabDatabase();
 
 // ---------------------------------------------------------------------------
-// Customers / products — find-or-create by name (simple case-insensitive match).
+// The store every write goes through (see ledger.ts). The tables are the
+// database's own tables; the transaction covers all of them, so a change and
+// its activity row commit or roll back together.
 // ---------------------------------------------------------------------------
 
-async function findOrCreateCustomer(name: string): Promise<number> {
-  const clean = name.trim() || "Customer";
-  const existing = await db.customers.toArray();
-  const match = existing.find((c) => c.name.toLowerCase() === clean.toLowerCase());
-  if (match?.id != null) return match.id;
-  return db.customers.add({ name: clean, phone: null, created_at: Date.now() });
+/** The tables a write can touch. Dexie's own tables satisfy this. */
+export interface LedgerTables {
+  customers: Table<Customer, number>;
+  products: Table<Product, number>;
+  orders: Table<Order, number>;
+  payments: Table<Payment, number>;
+  ingredients: Table<Ingredient, number>;
+  recipes: Table<Recipe, number>;
+  purchases: Table<Purchase, number>;
+  expenses: Table<Expense, number>;
+  entries: Table<Entry, number>;
+  activity: Table<ActivityRow, number>;
 }
 
-// ---------------------------------------------------------------------------
-// Save from the Home text box — still the basic parse for now (no AI).
-// The parsed amount is treated as the whole-order total; money.orderAmounts
-// resolves the unit price. We also log the raw text as an entry.
-// ---------------------------------------------------------------------------
-
-export async function saveParsedOrder(
-  parsed: ParsedOrder,
-  text: string,
-  language: string,
-): Promise<number> {
-  return db.transaction("rw", db.customers, db.orders, db.entries, async () => {
-    const customerId = await findOrCreateCustomer(parsed.customer || "Customer");
-    const quantity = parsed.quantity && parsed.quantity > 0 ? parsed.quantity : 1;
-    const resolved = orderAmounts(quantity, null, parsed.amount, 0);
-    const createdAt = Date.now();
-
-    const orderId = await db.orders.add({
-      customer_id: customerId,
-      product_id: null,
-      quantity,
-      unit_price: resolved.unitPrice ?? 0,
-      customizations: null,
-      status: "pending",
-      delivery_date: null,
-      created_at: createdAt,
-    });
-
-    await db.entries.add({
-      transcript: text,
-      extracted: { ...parsed },
-      model: null,
-      language,
-      created_at: createdAt,
-    });
-
-    return orderId;
-  });
+/** Runs `work` as one all-or-nothing transaction over every table. */
+export interface LedgerStore {
+  tables: LedgerTables;
+  transaction<T>(work: () => Promise<T>): Promise<T>;
 }
 
-// ---------------------------------------------------------------------------
-// Payments — record money received from a customer. The amount is spread over
-// their orders oldest first (money.allocatePayment decides the split), and one
-// payment row is written per order touched. Read and writes share one Dexie
-// transaction so they are atomic. The split is pure; this only does storage.
-// ---------------------------------------------------------------------------
-
-/**
- * Record a received payment for a customer. Throws (and writes nothing) if the
- * amount is more than the customer owes.
- */
-export async function recordReceivedPayment(
-  customerId: number,
-  amount: number,
-  mode: string,
-): Promise<void> {
-  await db.transaction("rw", db.orders, db.payments, async () => {
-    const orders = await db.orders.where("customer_id").equals(customerId).toArray();
-    const paidByOrder = await paidInByOrder(orders.map((o) => o.id!));
-
-    const payable: PayableOrder[] = orders.map((o) => ({
-      id: o.id!,
-      quantity: o.quantity,
-      unitPrice: o.unit_price,
-      status: o.status,
-      createdAt: o.created_at,
-      paid: paidByOrder.get(o.id!) || 0,
-    }));
-
-    const plan = allocatePayment(payable, amount);
-    if (plan.leftover > 0) {
-      throw new Error("Payment is more than the balance owed.");
-    }
-
-    const createdAt = Date.now();
-    for (const part of plan.allocations) {
-      await db.payments.add({
-        order_id: part.orderId,
-        direction: "in",
-        amount: part.amount,
-        mode,
-        created_at: createdAt,
-      });
-    }
-  });
-}
-
-/** Sum of received ("in") payments per order id, for the given order ids. */
-async function paidInByOrder(orderIds: number[]): Promise<Map<number, number>> {
-  const ids = new Set(orderIds);
-  const paid = new Map<number, number>();
-  const payments = await db.payments.where("direction").equals("in").toArray();
-  for (const p of payments) {
-    if (p.order_id != null && ids.has(p.order_id)) {
-      paid.set(p.order_id, (paid.get(p.order_id) || 0) + p.amount);
-    }
-  }
-  return paid;
-}
-
-/** Mark an order delivered (completed). Returns true if it actually changed. */
-export async function markDelivered(orderId: number): Promise<boolean> {
-  const updated = await db.orders.update(orderId, { status: "completed" });
-  return updated > 0;
-}
+/** The store the app uses: the real Dexie database. */
+export const dexieStore: LedgerStore = {
+  tables: db,
+  transaction: async (work) => db.transaction("rw", db.tables, work),
+};
 
 // ---------------------------------------------------------------------------
 // Read helpers used across the screens. Any money maths goes through money.ts.
@@ -464,6 +380,7 @@ export interface OrderRow {
   customer: string;
   product: string;
   quantity: number;
+  unitPrice: number;
   chips: { text: string; kind: "add" | "remove" }[];
   deliveryDate: number | null;
   delivered: boolean;
@@ -510,6 +427,7 @@ export async function orderRows(): Promise<OrderRow[]> {
       customer: customerById.get(order.customer_id ?? -1)?.name ?? "Customer",
       product: productById.get(order.product_id ?? -1)?.name ?? "Item",
       quantity: order.quantity,
+      unitPrice: order.unit_price,
       chips: customizationChips(order.customizations),
       deliveryDate: order.delivery_date,
       delivered: order.status === "completed",
@@ -523,201 +441,3 @@ export async function orderRows(): Promise<OrderRow[]> {
   return rows.reverse();
 }
 
-// ---------------------------------------------------------------------------
-// Products, recipes and purchases (Hisaab). These validate and store only; the
-// cost arithmetic lives in money.ts.
-// ---------------------------------------------------------------------------
-
-/** Create a hamper type with its selling price. */
-export async function addProduct(name: string, price: number): Promise<number> {
-  const clean = name.trim();
-  if (!clean) throw new Error("Give the hamper a name.");
-  if (!Number.isFinite(price) || price <= 0) throw new Error("Enter a selling price above zero.");
-  return db.products.add({ name: clean, price, created_at: Date.now() });
-}
-
-export interface RecipeLineInput {
-  name: string;
-  quantity: number; // per hamper, in unit
-  unit: CountUnit;
-}
-
-/**
- * Find an ingredient by name (case-insensitive), or create it if new. A new
- * ingredient is not bought or packed yet; its first purchase or recipe sets that.
- */
-async function findOrCreateIngredient(name: string): Promise<Ingredient> {
-  const key = name.trim().toLowerCase();
-  const all = await db.ingredients.toArray();
-  const existing = all.find((ing) => ing.name.trim().toLowerCase() === key);
-  if (existing) return existing;
-
-  const created: Ingredient = {
-    name: name.trim(),
-    unit: null,
-    counted_in: null,
-    pieces_per_kg: null,
-    category: "other",
-    latest_unit_cost: 0, // set by the first purchase
-    created_at: Date.now(),
-  };
-  created.id = await db.ingredients.add(created);
-  return created;
-}
-
-/** Replace a hamper's recipe with the given ingredient lines. */
-export async function saveRecipe(productId: number, lines: RecipeLineInput[]): Promise<void> {
-  const seen = new Set<string>();
-  for (const line of lines) {
-    const label = line.name.trim();
-    const key = label.toLowerCase();
-    if (!key) throw new Error("Every ingredient needs a name.");
-    if (!Number.isFinite(line.quantity) || line.quantity <= 0) {
-      throw new Error(`Enter a quantity above zero for ${label}.`);
-    }
-    if (seen.has(key)) throw new Error(`${label} is listed twice.`);
-    seen.add(key);
-  }
-
-  await db.transaction("rw", db.ingredients, db.recipes, async () => {
-    const rows: Recipe[] = [];
-    for (const line of lines) {
-      const ingredient = await findOrCreateIngredient(line.name);
-      if (ingredient.counted_in == null) {
-        await db.ingredients.update(ingredient.id!, { counted_in: line.unit });
-      } else if (ingredient.counted_in !== line.unit) {
-        throw new Error(`${ingredient.name} is counted in ${ingredient.counted_in}. Use ${ingredient.counted_in} for it.`);
-      }
-      rows.push({
-        product_id: productId,
-        ingredient_id: ingredient.id!,
-        quantity: line.quantity,
-        unit: line.unit,
-      });
-    }
-    await db.recipes.where("product_id").equals(productId).delete();
-    await db.recipes.bulkAdd(rows);
-  });
-}
-
-/** The question a purchase needs answered before it can be saved. */
-export type PurchaseQuestion = "packed_in" | "pieces_per_kg";
-
-/**
- * Thrown when a purchase needs an answer first. Nothing is saved, so the caller
- * can ask the question and save again. "packed_in": is a kilogram bought for the
- * first time packed in grams or in pieces? "pieces_per_kg": how many pieces are
- * in one kilogram of a kilogram packed as pieces?
- */
-export class PurchaseQuestionError extends Error {
-  readonly question: PurchaseQuestion;
-
-  constructor(question: PurchaseQuestion) {
-    super(question === "packed_in" ? "How is it packed?" : "How many pieces in one kilogram?");
-    this.name = "PurchaseQuestionError";
-    this.question = question;
-  }
-}
-
-export interface PurchaseInput {
-  item: string;
-  quantity: number;
-  unit: PurchaseUnit;
-  amount: number; // total paid for this purchase
-  packedIn?: CountUnit | null; // answer to "How is it packed?", if it was asked
-  piecesPerKg?: number | null; // answer to "How many pieces in one kilogram?", if it was asked
-}
-
-/**
- * Record a raw-material purchase. The item is matched to an ingredient (created
- * if new). Pieces are counted in pieces. A kilogram is counted in grams or pieces
- * as the ingredient is packed, and a kilogram packed as pieces needs its factor.
- * Missing answers throw PurchaseQuestionError and nothing is written.
- */
-export async function savePurchase(input: PurchaseInput): Promise<void> {
-  const item = input.item.trim();
-  if (!item) throw new Error("Name the item you bought.");
-  if (!Number.isFinite(input.quantity) || input.quantity <= 0) {
-    throw new Error("Enter a quantity above zero.");
-  }
-  if (!Number.isFinite(input.amount) || input.amount <= 0) {
-    throw new Error("Enter the amount paid, above zero.");
-  }
-  const givenFactor = input.piecesPerKg ?? null;
-  if (givenFactor !== null && (!Number.isFinite(givenFactor) || givenFactor <= 0)) {
-    throw new Error("Enter how many pieces are in one kilogram, above zero.");
-  }
-
-  await db.transaction("rw", db.ingredients, db.purchases, async () => {
-    // The purchase unit is the unit of this purchase; it does not lock the ingredient.
-    // How the ingredient is packed (counted_in) is what decides the rest.
-    const ingredient = await findOrCreateIngredient(item);
-
-    let counted: CountUnit;
-    if (input.unit === "pieces") {
-      counted = "pieces";
-    } else if (ingredient.counted_in != null) {
-      counted = ingredient.counted_in;
-    } else {
-      if (input.packedIn == null) throw new PurchaseQuestionError("packed_in");
-      counted = input.packedIn;
-    }
-    if (ingredient.counted_in != null && ingredient.counted_in !== counted) {
-      throw new Error(`${ingredient.name} is packed in ${ingredient.counted_in}, so it cannot be bought in ${input.unit}.`);
-    }
-
-    const factor =
-      input.unit === "kilograms" && counted === "pieces" ? (ingredient.pieces_per_kg ?? givenFactor) : null;
-    if (input.unit === "kilograms" && counted === "pieces" && factor == null) {
-      throw new PurchaseQuestionError("pieces_per_kg");
-    }
-
-    const countedQty = countedQuantity(input.quantity, input.unit, counted, factor);
-    await db.ingredients.update(ingredient.id!, {
-      unit: input.unit,
-      counted_in: counted,
-      pieces_per_kg: factor,
-      latest_unit_cost: costPerCountedUnit(input.amount, countedQty),
-    });
-    await db.purchases.add({
-      item,
-      quantity: input.quantity,
-      unit: input.unit,
-      ingredient_id: ingredient.id!,
-      amount: input.amount,
-      created_at: Date.now(),
-    });
-  });
-}
-
-/**
- * Set or change the pieces per kilogram of an ingredient that is bought in
- * kilograms and packed as pieces. The latest cost per piece is worked out again
- * from its latest purchase, so the cost follows the new factor.
- */
-export async function setPiecesPerKg(ingredientId: number, piecesPerKg: number): Promise<void> {
-  if (!Number.isFinite(piecesPerKg) || piecesPerKg <= 0) {
-    throw new Error("Enter how many pieces are in one kilogram, above zero.");
-  }
-
-  await db.transaction("rw", db.ingredients, db.purchases, async () => {
-    const ingredient = await db.ingredients.get(ingredientId);
-    if (!ingredient) throw new Error("That ingredient was not found.");
-    if (ingredient.counted_in !== "pieces") {
-      throw new Error(`${ingredient.name} is not packed as pieces, so it has no factor.`);
-    }
-
-    const purchases = await db.purchases.where("ingredient_id").equals(ingredientId).sortBy("created_at");
-    const latest = purchases[purchases.length - 1];
-    let latestUnitCost = ingredient.latest_unit_cost;
-    if (latest && latest.unit === "kilograms") {
-      const pieces = countedQuantity(latest.quantity, latest.unit, "pieces", piecesPerKg);
-      latestUnitCost = costPerCountedUnit(latest.amount, pieces);
-    }
-
-    await db.ingredients.update(ingredientId, {
-      pieces_per_kg: piecesPerKg,
-      latest_unit_cost: latestUnitCost,
-    });
-  });
-}

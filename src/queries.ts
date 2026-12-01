@@ -3,6 +3,7 @@
 // the screens only read the results.
 
 import { db, orderRows, type OrderRow, type Product } from "./db";
+import { describeActivity, type ChangeAction, type RecordType } from "./activity";
 import { pendingBucket, periodRange, todayBounds, type Period, type PendingBucket } from "./dates";
 import {
   ingredientTallies,
@@ -420,4 +421,61 @@ export async function recipeFor(productId: number): Promise<RecipeRowData[]> {
     quantity: r.quantity,
     unit: r.unit,
   }));
+}
+
+// ---------------------------------------------------------------------------
+// Payments on each order, and the activity history.
+// ---------------------------------------------------------------------------
+
+export interface PaymentRow {
+  id: number;
+  orderId: number;
+  amount: number;
+  mode: string;
+  modeLabel: string;
+  createdAt: number;
+}
+
+/** Each order's payments, oldest first, keyed by order id. */
+export async function paymentsByOrder(): Promise<Map<number, PaymentRow[]>> {
+  const payments = await db.payments.orderBy("created_at").toArray();
+  const byOrder = new Map<number, PaymentRow[]>();
+  for (const pay of payments) {
+    if (pay.order_id == null) continue;
+    const list = byOrder.get(pay.order_id) ?? [];
+    list.push({
+      id: pay.id!,
+      orderId: pay.order_id,
+      amount: pay.amount,
+      mode: pay.mode,
+      modeLabel: MODE_LABELS[pay.mode] ?? pay.mode,
+      createdAt: pay.created_at,
+    });
+    byOrder.set(pay.order_id, list);
+  }
+  return byOrder;
+}
+
+export type HistoryFilter = RecordType | "all";
+
+export interface HistoryItem {
+  id: number;
+  when: number; // epoch milliseconds
+  action: ChangeAction;
+  recordType: RecordType;
+  summary: string;
+}
+
+/** Every activity row, newest first, optionally only one record type. */
+export async function activityList(filter: HistoryFilter = "all"): Promise<HistoryItem[]> {
+  const rows = await db.activity.orderBy("created_at").reverse().toArray();
+  return rows
+    .filter((row) => filter === "all" || row.record_type === filter)
+    .map((row) => ({
+      id: row.id!,
+      when: row.created_at,
+      action: row.action,
+      recordType: row.record_type,
+      summary: describeActivity(row),
+    }));
 }

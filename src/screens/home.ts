@@ -5,7 +5,8 @@ import { el } from "../dom";
 import { screen, card, summaryCard, emptyState } from "../components";
 import { rupees } from "../format";
 import { parseOrder } from "../parse";
-import { saveParsedOrder } from "../db";
+import { dexieStore } from "../db";
+import { saveParsedOrder } from "../ledger";
 import { homeSummary, recentActivity } from "../queries";
 import { getInputLanguage } from "../prefs";
 import type { ScreenContext } from "../nav";
@@ -37,7 +38,7 @@ export async function render(ctx: ScreenContext): Promise<HTMLElement> {
       status.textContent = "Please type or speak something first.";
       return;
     }
-    await saveParsedOrder(parseOrder(text), text, lang);
+    await saveParsedOrder(dexieStore, parseOrder(text), text, lang);
     textarea.value = "";
     ctx.reload();
   }

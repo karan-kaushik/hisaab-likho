@@ -6,11 +6,12 @@ import { el } from "../dom";
 import { screen, card, emptyState } from "../components";
 import { rupees } from "../format";
 import { balancesByCustomer, type CustomerBalance } from "../queries";
-import { recordReceivedPayment } from "../db";
+import { dexieStore } from "../db";
+import { recordReceivedPayment } from "../ledger";
 import type { ScreenContext } from "../nav";
 
 // Payment modes offered for money received. No GPay option by design.
-const PAYMENT_MODES: { value: string; label: string }[] = [
+export const PAYMENT_MODES: { value: string; label: string }[] = [
   { value: "cash", label: "Cash" },
   { value: "upi", label: "UPI" },
   { value: "bank", label: "Bank transfer" },
@@ -128,7 +129,7 @@ function openReceiveDialog(item: CustomerBalance, ctx: ScreenContext): void {
 
     confirmButton.disabled = true;
     try {
-      await recordReceivedPayment(customerId, amount, mode);
+      await recordReceivedPayment(dexieStore, customerId, amount, mode);
       dialog.close();
       ctx.reload();
     } catch (err) {

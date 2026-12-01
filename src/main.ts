@@ -10,6 +10,7 @@ import { render as renderReports } from "./screens/reports";
 import { render as renderMaterials } from "./screens/materials";
 import { render as renderRecipes } from "./screens/recipes";
 import { render as renderSettings } from "./screens/settings";
+import { render as renderHistory } from "./screens/history";
 import { demoEnabled, seedDemoData } from "./demo";
 
 // Register the service worker so the app shell opens offline.
@@ -31,6 +32,7 @@ const RENDERERS: Record<Route, (ctx: ScreenContext) => Promise<HTMLElement>> = {
   materials: renderMaterials,
   recipes: renderRecipes,
   settings: renderSettings,
+  history: renderHistory,
 };
 
 const app = document.querySelector<HTMLDivElement>("#app")!;

@@ -14,7 +14,8 @@ import {
   unitSelect,
 } from "../components";
 import { costRate, quantity, rupees, withUnit } from "../format";
-import { PurchaseQuestionError, savePurchase, setPiecesPerKg } from "../db";
+import { dexieStore } from "../db";
+import { PurchaseQuestionError, savePurchase, setPiecesPerKg } from "../ledger";
 import { seasonMaterials } from "../queries";
 import {
   COUNT_UNITS,
@@ -177,7 +178,7 @@ function factorEditor(tally: IngredientTally, ctx: ScreenContext): HTMLElement {
   save.addEventListener("click", async () => {
     save.disabled = true;
     try {
-      await setPiecesPerKg(tally.ingredientId, Number(input.value));
+      await setPiecesPerKg(dexieStore, tally.ingredientId, Number(input.value));
       editingId = null;
       ctx.reload();
     } catch (err) {
@@ -270,7 +271,7 @@ function purchaseCard(ctx: ScreenContext, tallies: IngredientTally[]): HTMLEleme
     saveButton.disabled = true;
     const isKilograms = unit.value === "kilograms";
     try {
-      await savePurchase({
+      await savePurchase(dexieStore, {
         item: itemInput.value,
         quantity: Number(quantityInput.value),
         unit: unit.value as PurchaseUnit, // the select only offers valid units

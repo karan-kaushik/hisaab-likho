@@ -115,3 +115,14 @@ export function formatDate(ms: number | null): string {
   const { month, day } = istParts(ms);
   return `${day} ${MONTHS[month]}`;
 }
+
+/** A date and time in IST for the activity log, e.g. "1 Dec, 2:30 pm". */
+export function formatDateTime(ms: number): string {
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(ms);
+}

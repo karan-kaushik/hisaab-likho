@@ -5,7 +5,8 @@
 import { el } from "../dom";
 import { card, emptyState, segmented, subScreen, unitSelect } from "../components";
 import { rupees } from "../format";
-import { addProduct, saveRecipe, type Product, type RecipeLineInput } from "../db";
+import { dexieStore, type Product } from "../db";
+import { addProduct, saveRecipe, type RecipeLineInput } from "../ledger";
 import { ingredientNames, productList, recipeFor, type RecipeRowData } from "../queries";
 import { COUNT_UNITS, type CountUnit } from "../money";
 import type { ScreenContext } from "../nav";
@@ -84,7 +85,7 @@ async function editorCard(product: Product, names: string[], ctx: ScreenContext)
     }));
     saveButton.disabled = true;
     try {
-      await saveRecipe(product.id!, inputs);
+      await saveRecipe(dexieStore, product.id!, inputs);
       notice = `Recipe saved for ${product.name}.`;
       ctx.reload();
     } catch (err) {
@@ -174,7 +175,7 @@ function newProductCard(ctx: ScreenContext): HTMLElement {
 
   addButton.addEventListener("click", async () => {
     try {
-      selectedId = await addProduct(nameInput.value, Number(priceInput.value));
+      selectedId = await addProduct(dexieStore, nameInput.value, Number(priceInput.value));
       notice = "Hamper type added.";
       ctx.reload();
     } catch (err) {

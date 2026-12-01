@@ -27,6 +27,8 @@ The loop today: **type or speak → basic parse → store locally → show the l
 
 ## Rules
 
+- Every save, edit and delete goes through `commitChange` in `src/ledger.ts`, which writes its `activity` row in the same transaction; no other code writes to the activity table.
+
 ### Money maths
 - **All** money maths lives in plain, pure functions in `src/money.ts` — no
   framework, no AI, no network. Pure functions so they are trivial to test.

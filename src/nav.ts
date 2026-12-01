@@ -13,7 +13,8 @@ export type Route =
   | "reports"
   | "materials"
   | "recipes"
-  | "settings";
+  | "settings"
+  | "history";
 
 export const ROUTES: Route[] = [
   "home",
@@ -25,6 +26,7 @@ export const ROUTES: Route[] = [
   "materials",
   "recipes",
   "settings",
+  "history",
 ];
 
 interface Tab {
@@ -45,6 +47,7 @@ const TABS: Tab[] = [
 /** The bottom-nav tab a route belongs to (sections light up their hub's tab). */
 export function tabOf(route: Route): Route {
   if (route === "reports" || route === "materials" || route === "recipes") return "hisaab";
+  if (route === "history") return "settings";
   return route;
 }
 
