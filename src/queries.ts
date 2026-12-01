@@ -290,7 +290,13 @@ async function hamperCandidates(): Promise<HamperCandidate[]> {
       lines.push({ quantity: recipe.quantity, latestUnitCost: ing.latest_unit_cost });
     }
     if (lines.length > 0) {
-      candidates.push({ productId: product.id!, name: product.name, price: product.price, lines });
+      candidates.push({
+        productId: product.id!,
+        name: product.name,
+        price: product.price,
+        boxCost: product.box_cost ?? 0,
+        lines,
+      });
     }
   }
   return candidates;

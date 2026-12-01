@@ -11,6 +11,7 @@ import {
   recipeCost,
   ingredientTallies,
   mostProfitableHamper,
+  hamperProfits,
   type PayableOrder,
 } from "./money";
 
@@ -320,14 +321,24 @@ describe("mostProfitableHamper", () => {
     // Mini:   price 800,  cost 5 almonds @ 40 (200) + 1 box @ 50 (50)    = 250 -> profit 550
     // Gift:   price 1200, cost 20 almonds @ 40 (800) + 1 box @ 50 (50)   = 850 -> profit 350
     const best = mostProfitableHamper([
-      { productId: 1, name: "Deluxe", price: 1500, lines: [line(10, 40), line(2, 50)] },
-      { productId: 2, name: "Mini", price: 800, lines: [line(5, 40), line(1, 50)] },
-      { productId: 3, name: "Gift", price: 1200, lines: [line(20, 40), line(1, 50)] },
+      { productId: 1, name: "Deluxe", price: 1500, boxCost: 0, lines: [line(10, 40), line(2, 50)] },
+      { productId: 2, name: "Mini", price: 800, boxCost: 0, lines: [line(5, 40), line(1, 50)] },
+      { productId: 3, name: "Gift", price: 1200, boxCost: 0, lines: [line(20, 40), line(1, 50)] },
     ]);
     expect(best).toEqual({ productId: 1, name: "Deluxe", price: 1500, cost: 500, profit: 1000 });
   });
 
   it("returns null when there are no hampers", () => {
     expect(mostProfitableHamper([])).toBeNull();
+  });
+});
+
+describe("hamper box cost", () => {
+  it("adds the fixed box cost to each hamper's recipe cost", () => {
+    const [deluxe] = hamperProfits([
+      { productId: 1, name: "Deluxe", price: 1500, boxCost: 120, lines: [{ quantity: 2, latestUnitCost: 50 }] },
+    ]);
+    expect(deluxe.cost).toBe(220);
+    expect(deluxe.profit).toBe(1280);
   });
 });
