@@ -5,6 +5,8 @@
 
 import type {
   Customer,
+  Expense,
+  ExpenseCategory,
   Ingredient,
   LedgerStore,
   LedgerTables,
@@ -14,6 +16,7 @@ import type {
   Purchase,
   Recipe,
 } from "./db";
+import type { Draft } from "./intent";
 import { changedFields, toActivityRow, type ChangeDetail, type RecordType, type Snapshot } from "./activity";
 import {
   allocatePayment,
@@ -159,6 +162,87 @@ export async function saveParsedOrder(
 
     return { value: orderId, changes: [created("order", orderId, { ...record, id: orderId })] };
   });
+}
+
+/** The id of the customer with this name (case-insensitive), or null if there is none. */
+export async function findCustomerId(store: LedgerStore, name: string): Promise<number | null> {
+  const key = name.trim().toLowerCase();
+  const customers = await store.tables.customers.toArray();
+  const match = customers.find((c) => c.name.trim().toLowerCase() === key);
+  return match?.id ?? null;
+}
+
+/** Record an expense (labour, delivery, other). The note keeps the entry text. */
+export async function saveExpense(
+  store: LedgerStore,
+  input: { amount: number; category: ExpenseCategory; mode: string; note: string | null },
+): Promise<number> {
+  if (!Number.isFinite(input.amount) || input.amount <= 0) {
+    throw new Error("Enter an amount above zero.");
+  }
+  return commitChange(store, async (t) => {
+    const record: Expense = {
+      amount: input.amount,
+      category: input.category,
+      mode: input.mode,
+      note: input.note,
+      created_at: Date.now(),
+    };
+    const expenseId = await t.expenses.add(record);
+    return { value: expenseId, changes: [created("expense", expenseId, { ...record, id: expenseId })] };
+  });
+}
+
+/** Answers to the purchase questions, once the user has given them. */
+export interface PurchaseAnswers {
+  packedIn?: CountUnit | null;
+  piecesPerKg?: number | null;
+}
+
+/**
+ * Save one routed entry through the existing write paths. Each path goes through
+ * commitChange, so every saved entry is logged. A payment needs its customer to
+ * exist already. A purchase may throw PurchaseQuestionError, and nothing is saved then.
+ */
+export async function saveDraft(
+  store: LedgerStore,
+  draft: Draft,
+  text: string,
+  language: string,
+  answers: PurchaseAnswers = {},
+): Promise<void> {
+  switch (draft.type) {
+    case "order":
+      await saveParsedOrder(store, draft.parsed, text, language);
+      return;
+    case "payment": {
+      if (draft.amount === null) throw new Error("Enter the amount.");
+      const customerId = await findCustomerId(store, draft.customer);
+      if (customerId === null) {
+        throw new Error(`No customer named ${draft.customer} yet. Save an order for them first.`);
+      }
+      await recordReceivedPayment(store, customerId, draft.amount, draft.mode);
+      return;
+    }
+    case "purchase": {
+      if (draft.quantity === null || draft.unit === null || draft.amount === null) {
+        throw new Error("Add the quantity, unit and cost.");
+      }
+      await savePurchase(store, {
+        item: draft.item,
+        quantity: draft.quantity,
+        unit: draft.unit,
+        amount: draft.amount,
+        packedIn: answers.packedIn ?? null,
+        piecesPerKg: answers.piecesPerKg ?? null,
+      });
+      return;
+    }
+    case "expense":
+      if (draft.amount === null) throw new Error("Enter the amount.");
+      await saveExpense(store, { amount: draft.amount, category: draft.category, mode: "cash", note: text });
+      return;
+  }
 }
 
 /** Mark an order delivered (completed). Returns true if it actually changed. */

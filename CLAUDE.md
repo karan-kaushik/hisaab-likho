@@ -65,6 +65,7 @@ The loop today: **type or speak → basic parse → store locally → show the l
   `orderValue`, `oldestUnpaidOrderId`, `profitSummary`).
 - `src/money.test.ts` — Vitest tests for the money functions.
 - `src/parse.ts` — the basic text parse (customer / quantity / amount).
+- `src/intent.ts` + `src/intentRules.ts` — the Home entry router (order / payment / purchase / expense, English and Hindi keywords in one rules module).
 - `src/db.ts` — Dexie database (schema `SCHEMA_VERSION`, v1→v2 upgrade) and the
   save / load / payment / mark-delivered helpers.
 - `src/queries.ts` — derived screen data (summaries, order list, pending groups,

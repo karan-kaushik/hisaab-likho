@@ -27,7 +27,7 @@ const MODE_LABELS: Record<string, string> = {
   card: "Card",
 };
 
-const CATEGORY_LABELS: Record<string, string> = {
+export const CATEGORY_LABELS: Record<string, string> = {
   labor: "Labour",
   delivery: "Delivery",
   other: "Other",

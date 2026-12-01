@@ -23,7 +23,7 @@ function allNumbers(text: string): number[] {
 }
 
 /** The amount: a number next to a money marker, else the largest number. */
-function findAmount(text: string): number | null {
+export function findAmount(text: string): number | null {
   const after = text.match(new RegExp(`(?:${MONEY_WORDS})\\s*(\\d[\\d,]*(?:\\.\\d+)?)`, "i"));
   if (after) return Number(after[1].replace(/,/g, ""));
 

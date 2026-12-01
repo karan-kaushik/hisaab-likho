@@ -79,10 +79,12 @@ export interface Purchase {
   created_at: number;
 }
 
+export type ExpenseCategory = "labor" | "delivery" | "other";
+
 export interface Expense {
   id?: number;
   amount: number;
-  category: "labor" | "delivery" | "other";
+  category: ExpenseCategory;
   mode: string; // cash | upi | bank | card
   note: string | null;
   created_at: number;
