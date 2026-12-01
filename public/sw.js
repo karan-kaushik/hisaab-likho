@@ -5,22 +5,29 @@
 // stale code across reloads.
 
 // Bump this whenever the caching rules change; activate purges older caches.
-const CACHE = "hisaab-shell-v2";
+const CACHE = "hisaab-shell-v3";
+
+// The app's base path (e.g. "/hisaab-likho/"): this file sits at the base, so
+// its own URL tells us where the app lives. Shell paths are built from it.
+const BASE = new URL("./", self.location.href).pathname;
 
 const SHELL = [
-  "/",
-  "/index.html",
-  "/manifest.webmanifest",
-  "/icon-192.png",
-  "/icon-512.png",
+  BASE,
+  BASE + "index.html",
+  BASE + "manifest.webmanifest",
+  BASE + "icon-192.png",
+  BASE + "icon-512.png",
 ];
 
 // Paths that must bypass the cache entirely: Vite dev modules, source files,
 // and anything with a query string (dev modules carry ?t=… cache-busters).
-const DEV_PREFIXES = ["/src/", "/@vite", "/@id", "/@fs", "/node_modules"];
+const DEV_PREFIXES = ["src/", "@vite", "@id", "@fs", "node_modules"];
 
 function bypassCache(url) {
-  return url.search !== "" || DEV_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
+  return (
+    url.search !== "" ||
+    DEV_PREFIXES.some((prefix) => url.pathname.startsWith(BASE + prefix))
+  );
 }
 
 self.addEventListener("install", (event) => {
@@ -48,7 +55,7 @@ self.addEventListener("fetch", (event) => {
 
   // Navigations: network-first, fall back to the cached shell when offline.
   if (request.mode === "navigate") {
-    event.respondWith(fetch(request).catch(() => caches.match("/index.html")));
+    event.respondWith(fetch(request).catch(() => caches.match(BASE + "index.html")));
     return;
   }
 

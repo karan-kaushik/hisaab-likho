@@ -2,20 +2,20 @@
   "name": "Hisaab Likho",
   "short_name": "Hisaab",
   "description": "A voice-first bookkeeping spike.",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "/hisaab-likho/",
+  "scope": "/hisaab-likho/",
   "display": "standalone",
   "theme_color": "#0E6B5A",
   "background_color": "#F5F6F8",
   "icons": [
     {
-      "src": "/icon-192.png",
+      "src": "/hisaab-likho/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/icon-512.png",
+      "src": "/hisaab-likho/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
