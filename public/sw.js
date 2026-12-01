@@ -1,8 +1,12 @@
 // A small service worker that caches the app shell so Hisaab Likho opens
-// offline. It serves cached files first and falls back to the network,
-// adding same-origin responses to the cache as they are fetched.
+// offline. Navigations are network-first (new code always wins); built assets
+// are cached as they are fetched. Dev modules are never cached, so the Vite
+// dev server is always served fresh — caching hashed/dev modules would pin
+// stale code across reloads.
 
-const CACHE = "hisaab-shell-v1";
+// Bump this whenever the caching rules change; activate purges older caches.
+const CACHE = "hisaab-shell-v2";
+
 const SHELL = [
   "/",
   "/index.html",
@@ -10,6 +14,14 @@ const SHELL = [
   "/icon-192.png",
   "/icon-512.png",
 ];
+
+// Paths that must bypass the cache entirely: Vite dev modules, source files,
+// and anything with a query string (dev modules carry ?t=… cache-busters).
+const DEV_PREFIXES = ["/src/", "/@vite", "/@id", "/@fs", "/node_modules"];
+
+function bypassCache(url) {
+  return url.search !== "" || DEV_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
@@ -31,21 +43,31 @@ self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET") return;
 
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+
+  // Navigations: network-first, fall back to the cached shell when offline.
+  if (request.mode === "navigate") {
+    event.respondWith(fetch(request).catch(() => caches.match("/index.html")));
+    return;
+  }
+
+  // Dev modules and query-string requests: straight to the network, no cache.
+  if (bypassCache(url)) return;
+
+  // Static assets (built bundles, icons, manifest): stale-while-revalidate.
   event.respondWith(
     caches.match(request).then((cached) => {
-      if (cached) return cached;
-
-      return fetch(request)
+      const network = fetch(request)
         .then((response) => {
-          // Cache same-origin successful responses for next time offline.
-          const sameOrigin = new URL(request.url).origin === self.location.origin;
-          if (response.ok && sameOrigin) {
+          if (response.ok) {
             const copy = response.clone();
             caches.open(CACHE).then((cache) => cache.put(request, copy));
           }
           return response;
         })
-        .catch(() => caches.match("/index.html"));
+        .catch(() => cached);
+      return cached || network;
     })
   );
 });
