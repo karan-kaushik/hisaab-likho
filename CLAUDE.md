@@ -85,7 +85,7 @@ The loop today: **type or speak → basic parse → store locally → show the l
 - **Pending** (`src/screens/pending.ts`) — undelivered orders grouped Overdue /
   Today / This week / Later, sorted by delivery date, each with Mark delivered.
 - **Payments** (`src/screens/payments.ts`) — total still owed plus one card per
-  customer with their balance.
+  customer with their balance, each with Mark received (editable amount, Cash / UPI / Bank transfer, applied oldest-order-first in one transaction) and Remind on WhatsApp (share sheet or copy; no phone numbers stored, no WhatsApp API).
 - **Settings** (`src/screens/settings.ts`) — default input language (English or
   Hindi) saved in localStorage; it only sets the Home text box's `lang`.
 

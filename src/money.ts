@@ -128,6 +128,40 @@ export function oldestUnpaidOrderId(orders: PayableOrder[]): number | null {
   return null;
 }
 
+export interface PaymentAllocation {
+  orderId: number;
+  amount: number;
+}
+
+export interface PaymentPlan {
+  allocations: PaymentAllocation[]; // one entry per order the payment touches
+  leftover: number; // money not needed because every order is already settled
+}
+
+/**
+ * Spread a received payment across a customer's orders, oldest first. Each
+ * order is cleared before the next one gets anything, so a part-payment lands
+ * on the oldest order and the remainder flows to the next. Cancelled orders are
+ * skipped. Pure: the caller reads the rows and writes the payments.
+ */
+export function allocatePayment(orders: PayableOrder[], amount: number): PaymentPlan {
+  const sorted = [...orders].sort((a, b) => a.createdAt - b.createdAt);
+  const allocations: PaymentAllocation[] = [];
+  let remaining = amount;
+
+  for (const order of sorted) {
+    if (remaining <= 0) break;
+    if (order.status === "cancelled") continue;
+    const owed = orderValue(order.quantity, order.unitPrice) - order.paid;
+    if (owed <= 0) continue;
+    const take = Math.min(owed, remaining);
+    allocations.push({ orderId: order.id, amount: take });
+    remaining -= take;
+  }
+
+  return { allocations, leftover: Math.max(remaining, 0) };
+}
+
 export interface ProfitInput {
   // Non-cancelled orders contribute revenue = quantity x unitPrice.
   orders: { id: number; quantity: number; unitPrice: number; status: string }[];

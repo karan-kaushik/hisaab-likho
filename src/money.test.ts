@@ -5,6 +5,7 @@ import {
   orderAmounts,
   oldestUnpaidOrderId,
   profitSummary,
+  allocatePayment,
   type PayableOrder,
 } from "./money";
 
@@ -120,6 +121,53 @@ describe("oldestUnpaidOrderId", () => {
       make({ id: 2, quantity: 2, unitPrice: 500, paid: 1000 }),
     ];
     expect(oldestUnpaidOrderId(orders)).toBeNull();
+  });
+});
+
+describe("allocatePayment", () => {
+  const make = (over: Partial<PayableOrder> & { id: number }): PayableOrder => ({
+    quantity: 1,
+    unitPrice: 1000,
+    status: "pending",
+    createdAt: over.id,
+    paid: 0,
+    ...over,
+  });
+
+  it("applies a part-payment across two orders: oldest cleared first, rest to the next", () => {
+    const orders = [
+      make({ id: 2, quantity: 2, unitPrice: 1000 }), // newer, owes 2000
+      make({ id: 1, quantity: 1, unitPrice: 1000 }), // oldest, owes 1000
+    ];
+    const plan = allocatePayment(orders, 1500);
+    expect(plan.allocations).toEqual([
+      { orderId: 1, amount: 1000 }, // oldest order fully cleared
+      { orderId: 2, amount: 500 }, // remainder goes to the next order
+    ]);
+    expect(plan.leftover).toBe(0);
+  });
+
+  it("counts money already paid on an order before allocating", () => {
+    const orders = [
+      make({ id: 1, paid: 600 }), // owes 400
+      make({ id: 2 }), // owes 1000
+    ];
+    const plan = allocatePayment(orders, 500);
+    expect(plan.allocations).toEqual([
+      { orderId: 1, amount: 400 },
+      { orderId: 2, amount: 100 },
+    ]);
+  });
+
+  it("reports leftover when the payment exceeds everything owed", () => {
+    const plan = allocatePayment([make({ id: 1 })], 1200);
+    expect(plan.allocations).toEqual([{ orderId: 1, amount: 1000 }]);
+    expect(plan.leftover).toBe(200);
+  });
+
+  it("skips cancelled orders", () => {
+    const plan = allocatePayment([make({ id: 1, status: "cancelled" }), make({ id: 2 })], 300);
+    expect(plan.allocations).toEqual([{ orderId: 2, amount: 300 }]);
   });
 });
 

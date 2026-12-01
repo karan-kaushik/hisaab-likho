@@ -216,6 +216,7 @@ export async function pendingGroups(now: number = Date.now()): Promise<PendingGr
 }
 
 export interface CustomerBalance {
+  customerId: number | null;
   customer: string;
   balance: number;
   orders: number;
@@ -229,18 +230,21 @@ export interface Balances {
 /** Total still owed plus one entry per customer who owes, biggest first. */
 export async function balancesByCustomer(): Promise<Balances> {
   const rows = await orderRows();
-  const byCustomer = new Map<string, CustomerBalance>();
+  const byCustomer = new Map<number | string, CustomerBalance>();
 
   for (const row of rows) {
     if (row.balance <= 0) continue;
-    const entry = byCustomer.get(row.customer) ?? {
+    // Group by customer id; fall back to the name only for orphaned orders.
+    const key = row.customerId ?? row.customer;
+    const entry = byCustomer.get(key) ?? {
+      customerId: row.customerId,
       customer: row.customer,
       balance: 0,
       orders: 0,
     };
     entry.balance += row.balance;
     entry.orders += 1;
-    byCustomer.set(row.customer, entry);
+    byCustomer.set(key, entry);
   }
 
   const items = [...byCustomer.values()].sort((a, b) => b.balance - a.balance);

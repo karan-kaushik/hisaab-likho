@@ -1,5 +1,5 @@
 import Dexie, { type Table, type Transaction } from "dexie";
-import { oldestUnpaidOrderId, orderAmounts, orderValue, type PayableOrder } from "./money";
+import { allocatePayment, orderAmounts, orderValue, type PayableOrder } from "./money";
 import type { ParsedOrder } from "./parse";
 
 // Local browser database (IndexedDB via Dexie). The tables mirror the Python
@@ -243,44 +243,49 @@ export async function saveParsedOrder(
 }
 
 // ---------------------------------------------------------------------------
-// Payments — apply a received payment to the customer's oldest unpaid order,
-// all inside one Dexie transaction so the read and the write are atomic. The
-// decision of *which* order is pure (money.oldestUnpaidOrderId); the storage
-// orchestration lives here, per the CLAUDE.md "money.ts stays pure" rule.
+// Payments — record money received from a customer. The amount is spread over
+// their orders oldest first (money.allocatePayment decides the split), and one
+// payment row is written per order touched. Read and writes share one Dexie
+// transaction so they are atomic. The split is pure; this only does storage.
 // ---------------------------------------------------------------------------
 
-export async function applyPayment(
+/**
+ * Record a received payment for a customer. Throws (and writes nothing) if the
+ * amount is more than the customer owes.
+ */
+export async function recordReceivedPayment(
   customerId: number,
   amount: number,
   mode: string,
-  direction: "in" | "out" = "in",
-): Promise<number> {
-  return db.transaction("rw", db.orders, db.payments, async () => {
-    let linkedOrderId: number | null = null;
+): Promise<void> {
+  await db.transaction("rw", db.orders, db.payments, async () => {
+    const orders = await db.orders.where("customer_id").equals(customerId).toArray();
+    const paidByOrder = await paidInByOrder(orders.map((o) => o.id!));
 
-    if (direction === "in") {
-      const orders = await db.orders.where("customer_id").equals(customerId).toArray();
-      const paidByOrder = await paidInByOrder(orders.map((o) => o.id!).filter(Boolean));
+    const payable: PayableOrder[] = orders.map((o) => ({
+      id: o.id!,
+      quantity: o.quantity,
+      unitPrice: o.unit_price,
+      status: o.status,
+      createdAt: o.created_at,
+      paid: paidByOrder.get(o.id!) || 0,
+    }));
 
-      const payable: PayableOrder[] = orders.map((o) => ({
-        id: o.id!,
-        quantity: o.quantity,
-        unitPrice: o.unit_price,
-        status: o.status,
-        createdAt: o.created_at,
-        paid: paidByOrder.get(o.id!) || 0,
-      }));
-
-      linkedOrderId = oldestUnpaidOrderId(payable);
+    const plan = allocatePayment(payable, amount);
+    if (plan.leftover > 0) {
+      throw new Error("Payment is more than the balance owed.");
     }
 
-    return db.payments.add({
-      order_id: linkedOrderId,
-      direction,
-      amount,
-      mode,
-      created_at: Date.now(),
-    });
+    const createdAt = Date.now();
+    for (const part of plan.allocations) {
+      await db.payments.add({
+        order_id: part.orderId,
+        direction: "in",
+        amount: part.amount,
+        mode,
+        created_at: createdAt,
+      });
+    }
   });
 }
 
@@ -309,6 +314,7 @@ export async function markDelivered(orderId: number): Promise<boolean> {
 
 export interface OrderRow {
   id: number;
+  customerId: number | null;
   customer: string;
   product: string;
   quantity: number;
@@ -354,6 +360,7 @@ export async function orderRows(): Promise<OrderRow[]> {
     const paid = paidByOrder.get(order.id!) || 0;
     rows.push({
       id: order.id!,
+      customerId: order.customer_id,
       customer: customerById.get(order.customer_id ?? -1)?.name ?? "Customer",
       product: productById.get(order.product_id ?? -1)?.name ?? "Item",
       quantity: order.quantity,

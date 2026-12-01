@@ -366,6 +366,110 @@ body {
   white-space: nowrap;
 }
 
+.owe-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.action-btn {
+  flex: 1 1 auto;
+  min-height: var(--touch-min);
+  padding: 8px 16px;
+  font: inherit;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--teal);
+  border: 1px solid var(--teal);
+  border-radius: var(--radius-row);
+  cursor: pointer;
+}
+.action-btn:active {
+  transform: translateY(1px);
+}
+.action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.action-btn-outline {
+  color: var(--teal);
+  background: var(--card);
+}
+
+.owe-status {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.owe-status:empty {
+  display: none;
+}
+
+/* Mark received confirmation */
+.pay-dialog {
+  width: min(420px, calc(100% - 32px));
+  padding: 20px;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+.pay-dialog::backdrop {
+  background: rgba(22, 25, 29, 0.45);
+}
+
+.pay-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pay-title {
+  margin: 0;
+  color: var(--teal);
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+.pay-label {
+  font-weight: 600;
+}
+.pay-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pay-input {
+  width: 100%;
+  min-height: var(--touch-min);
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 1.1rem;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.pay-input:focus {
+  outline: none;
+  border-color: var(--teal);
+  box-shadow: 0 0 0 3px rgba(14, 107, 90, 0.15);
+}
+.pay-error {
+  margin: 0;
+  color: var(--orange);
+  font-size: 0.9rem;
+}
+.pay-error:empty {
+  display: none;
+}
+.pay-buttons {
+  display: flex;
+  gap: 8px;
+}
+.pay-buttons > * {
+  flex: 1;
+}
+
 /* --- Settings ------------------------------------------------------------- */
 .choice-row {
   display: flex;
