@@ -321,7 +321,6 @@ export interface HamperCandidate {
   productId: number;
   name: string;
   price: number; // selling price
-  boxCost: number; // fixed cost of this hamper's box, per hamper
   lines: RecipeLine[];
 }
 
@@ -336,7 +335,7 @@ export interface HamperProfit {
 /** Selling price minus recipe cost for each hamper. */
 export function hamperProfits(hampers: HamperCandidate[]): HamperProfit[] {
   return hampers.map((hamper) => {
-    const cost = recipeCost(hamper.lines) + hamper.boxCost;
+    const cost = recipeCost(hamper.lines);
     return {
       productId: hamper.productId,
       name: hamper.name,

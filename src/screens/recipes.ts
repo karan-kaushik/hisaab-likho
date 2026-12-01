@@ -5,7 +5,7 @@
 import { el } from "../dom";
 import { card, emptyState, segmented, subScreen, unitSelect } from "../components";
 import { rupees } from "../format";
-import { addProduct, saveRecipe, setBoxCost, type Product, type RecipeLineInput } from "../db";
+import { addProduct, saveRecipe, type Product, type RecipeLineInput } from "../db";
 import { ingredientNames, productList, recipeFor, type RecipeRowData } from "../queries";
 import { COUNT_UNITS, type CountUnit } from "../money";
 import type { ScreenContext } from "../nav";
@@ -25,10 +25,7 @@ export async function render(ctx: ScreenContext): Promise<HTMLElement> {
   const sections: (HTMLElement | null)[] = [];
   if (message) sections.push(el("p", { class: "status-ok", text: message, attrs: { role: "status" } }));
   sections.push(productCard(products, current, ctx));
-  if (current) {
-    sections.push(boxCard(current, ctx));
-    sections.push(await editorCard(current, names, ctx));
-  }
+  if (current) sections.push(await editorCard(current, names, ctx));
   sections.push(newProductCard(ctx));
 
   return subScreen("Recipes", "Raw materials", () => ctx.navigate("materials"), sections);
@@ -50,42 +47,6 @@ function productCard(products: Product[], current: Product | null, ctx: ScreenCo
     },
   );
   return card([title, picker]);
-}
-
-/** The fixed box cost of the chosen hamper, saved on its own. */
-function boxCard(product: Product, ctx: ScreenContext): HTMLElement {
-  const input = el("input", {
-    class: "field-input",
-    type: "number",
-    attrs: {
-      inputmode: "decimal",
-      min: "0",
-      step: "any",
-      placeholder: "Box cost (₹)",
-      "aria-label": "Box cost per hamper",
-    },
-  });
-  input.value = String(product.box_cost ?? 0);
-  const status = el("p", { class: "owe-status", attrs: { role: "status" } });
-  const saveButton = el("button", { class: "action-btn", type: "button", text: "Save box cost" });
-
-  saveButton.addEventListener("click", async () => {
-    saveButton.disabled = true;
-    try {
-      await setBoxCost(product.id!, Number(input.value));
-      notice = `Box cost saved for ${product.name}.`;
-      ctx.reload();
-    } catch (err) {
-      status.textContent = err instanceof Error ? err.message : "Could not save the box cost.";
-      saveButton.disabled = false;
-    }
-  });
-
-  return card([
-    el("h3", { class: "card-title", text: `Box for ${product.name}` }),
-    el("p", { class: "note", text: "A fixed cost for each hamper's box, added to its cost." }),
-    el("div", { class: "form-stack" }, [input, status, saveButton]),
-  ]);
 }
 
 /** Ingredient lines for the chosen hamper, with add, remove and save. */

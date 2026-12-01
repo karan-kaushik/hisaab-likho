@@ -294,7 +294,6 @@ async function hamperCandidates(): Promise<HamperCandidate[]> {
         productId: product.id!,
         name: product.name,
         price: product.price,
-        boxCost: product.box_cost ?? 0,
         lines,
       });
     }

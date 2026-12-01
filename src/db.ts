@@ -31,7 +31,6 @@ export interface Product {
   id?: number;
   name: string;
   price: number;
-  box_cost?: number; // fixed cost of this hamper's box, per hamper; missing means 0
   created_at: number;
 }
 
@@ -139,7 +138,7 @@ class HisaabDatabase extends Dexie {
     // lines carry their unit. No index changes.
     this.version(4).stores(STORES_V2).upgrade(migrateV3ToV4);
 
-    // v5 — hamper types gain a box cost. Existing rows simply have none (0).
+    // v5 — no change to the table shapes. Kept so databases already on v5 still open.
     this.version(SCHEMA_VERSION).stores(STORES_V2);
   }
 }
@@ -536,15 +535,6 @@ export async function addProduct(name: string, price: number): Promise<number> {
   if (!clean) throw new Error("Give the hamper a name.");
   if (!Number.isFinite(price) || price <= 0) throw new Error("Enter a selling price above zero.");
   return db.products.add({ name: clean, price, created_at: Date.now() });
-}
-
-/** Set the fixed box cost of a hamper, per hamper. Zero is allowed. */
-export async function setBoxCost(productId: number, boxCost: number): Promise<void> {
-  if (!Number.isFinite(boxCost) || boxCost < 0) {
-    throw new Error("Enter the box cost as zero or more.");
-  }
-  const updated = await db.products.update(productId, { box_cost: boxCost });
-  if (updated === 0) throw new Error("That hamper was not found.");
 }
 
 export interface RecipeLineInput {
