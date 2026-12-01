@@ -1,12 +1,20 @@
-/* Theme colours for the spike. */
+/* Theme colours and layout. Tokens ported from the Python app/theme.py so the
+   screens stay on-brand: teal for money in, orange for money out / pending. */
 :root {
-  --teal: #0e6b5a;
+  --teal: #0e6b5a; /* money in, primary buttons */
   --teal-dark: #0a5547;
+  --teal-tint: #e3f1ed;
+  --orange: #b4530a; /* money out, pending amounts */
+  --orange-tint: #fbebdd;
   --bg: #f5f6f8;
   --card: #ffffff;
-  --ink: #1f2933;
-  --muted: #6b7682;
-  --line: #e3e6ea;
+  --ink: #16191d;
+  --muted: #5b6470;
+  --line: #dde1e6;
+
+  --radius-card: 16px;
+  --radius-row: 14px;
+  --touch-min: 44px; /* every tap target is at least this tall */
 }
 
 * {
@@ -21,32 +29,81 @@ body {
   line-height: 1.5;
 }
 
+/* --- Page shell: screen scrolls, bottom nav is fixed ---------------------- */
 .page {
   max-width: 560px;
   margin: 0 auto;
-  padding: 16px;
+  padding: 16px 16px calc(84px + env(safe-area-inset-bottom, 0px));
 }
 
-.header {
-  padding: 8px 0 16px;
-}
-
-.title {
-  margin: 0;
+.screen-title {
+  margin: 4px 0 16px;
   color: var(--teal);
-  font-size: 1.75rem;
+  font-size: 1.6rem;
   font-weight: 700;
 }
 
-.entry-card,
-.list-card {
+/* --- Cards ---------------------------------------------------------------- */
+.card {
   background: var(--card);
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: var(--radius-card);
   padding: 16px;
   margin-bottom: 16px;
 }
 
+.card-title {
+  margin: 0 0 12px;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.card-list > .card:last-child {
+  margin-bottom: 0;
+}
+
+/* --- Tone helpers --------------------------------------------------------- */
+.tone-in {
+  color: var(--teal);
+}
+.tone-out,
+.tone-pending {
+  color: var(--orange);
+}
+.tone-neutral {
+  color: var(--ink);
+}
+
+/* --- Home summary cards --------------------------------------------------- */
+.summary-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.summary-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: var(--touch-min);
+}
+
+.summary-label {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.summary-value {
+  font-size: 1.4rem;
+  font-weight: 700;
+}
+
+/* --- Entry box ------------------------------------------------------------ */
 .field-label {
   display: block;
   font-weight: 600;
@@ -62,6 +119,7 @@ body {
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 10px;
+  min-height: var(--touch-min);
 }
 
 .entry:focus {
@@ -76,65 +134,301 @@ body {
   font-size: 0.875rem;
 }
 
+.status {
+  margin: 0 0 8px;
+  color: var(--orange);
+  font-size: 0.9rem;
+}
+
 .save-btn {
   width: 100%;
+  min-height: 52px;
   padding: 12px 16px;
   font: inherit;
   font-weight: 600;
   color: #ffffff;
   background: var(--teal);
   border: none;
-  border-radius: 10px;
+  border-radius: var(--radius-row);
   cursor: pointer;
 }
 
 .save-btn:hover {
   background: var(--teal-dark);
 }
-
 .save-btn:active {
   transform: translateY(1px);
 }
 
-.list-title {
-  margin: 0 0 12px;
-  font-size: 1.1rem;
-}
-
-.status {
-  margin: 0 0 8px;
-  color: var(--muted);
-  font-size: 0.9rem;
-}
-
-.orders {
-  list-style: none;
+/* --- Recent entries / activity ------------------------------------------- */
+.activity,
+.empty {
   margin: 0;
+}
+
+.activity {
+  list-style: none;
   padding: 0;
 }
 
-.order {
+.activity-row {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 12px 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
   border-top: 1px solid var(--line);
 }
-
-.order:first-child {
+.activity-row:first-child {
   border-top: none;
 }
 
-.order-customer {
+.activity-main {
+  display: flex;
+  flex-direction: column;
+}
+.activity-title {
   font-weight: 600;
 }
-
-.order-detail {
-  color: var(--teal-dark);
-  font-size: 0.95rem;
-}
-
-.order-text {
+.activity-sub {
   color: var(--muted);
   font-size: 0.85rem;
+}
+.activity-amount {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.empty {
+  color: var(--muted);
+  padding: 8px 0;
+}
+
+/* --- Filter chips (Orders) ----------------------------------------------- */
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.filter-chip {
+  min-height: var(--touch-min);
+  padding: 8px 16px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--teal);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.filter-chip-active {
+  color: #ffffff;
+  background: var(--teal);
+  border-color: var(--teal);
+}
+
+/* --- Order cards ---------------------------------------------------------- */
+.order-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.order-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.order-customer {
+  font-weight: 700;
+  font-size: 1.05rem;
+}
+.order-date {
+  color: var(--muted);
+  font-size: 0.9rem;
+  white-space: nowrap;
+}
+.order-sub {
+  color: var(--ink);
+}
+
+.order-money {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-weight: 600;
+}
+.order-total {
+  color: var(--ink);
+}
+
+/* Customization chips */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  font-size: 0.8rem;
+  padding: 2px 10px;
+  border-radius: 999px;
+}
+.chip-add {
+  color: var(--teal);
+  background: var(--teal-tint);
+}
+.chip-remove {
+  color: var(--orange);
+  background: var(--orange-tint);
+}
+
+.mark-btn {
+  align-self: flex-start;
+  min-height: var(--touch-min);
+  padding: 8px 18px;
+  font: inherit;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--teal);
+  border: none;
+  border-radius: var(--radius-row);
+  cursor: pointer;
+}
+.mark-btn:active {
+  transform: translateY(1px);
+}
+
+.badge {
+  align-self: flex-start;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 4px 12px;
+  border-radius: 999px;
+}
+.badge-done {
+  color: var(--teal);
+  background: var(--teal-tint);
+}
+
+/* --- Pending groups ------------------------------------------------------- */
+.group-card {
+  padding-bottom: 8px;
+}
+.group-title {
+  margin: 0 0 12px;
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+.group-card .order-card {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 12px;
+}
+
+/* --- Payments ------------------------------------------------------------- */
+.owed-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.owed-label {
+  color: var(--muted);
+}
+.owed-value {
+  font-size: 1.8rem;
+  font-weight: 700;
+}
+
+.owe-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.owe-main {
+  display: flex;
+  flex-direction: column;
+}
+.owe-customer {
+  font-weight: 700;
+}
+.owe-sub {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.owe-amount {
+  font-size: 1.1rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* --- Settings ------------------------------------------------------------- */
+.choice-row {
+  display: flex;
+  gap: 8px;
+}
+.choice {
+  flex: 1;
+  min-height: var(--touch-min);
+  padding: 10px 16px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--teal);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-row);
+  cursor: pointer;
+}
+.choice-active {
+  color: #ffffff;
+  background: var(--teal);
+  border-color: var(--teal);
+}
+
+/* --- Bottom navigation ---------------------------------------------------- */
+.bottom-nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  justify-content: space-around;
+  background: var(--card);
+  border-top: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  z-index: 10;
+}
+
+.nav-btn {
+  flex: 1;
+  min-height: 60px;
+  min-width: var(--touch-min);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 4px;
+  font: inherit;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.nav-btn-active {
+  color: var(--teal);
+}
+
+.nav-icon {
+  font-size: 1.25rem;
+  line-height: 1;
+}
+.nav-label {
+  font-size: 0.75rem;
+  font-weight: 600;
 }

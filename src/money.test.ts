@@ -1,5 +1,15 @@
 import { describe, it, expect } from "vitest";
-import { balance } from "./money";
+import {
+  balance,
+  orderValue,
+  orderAmounts,
+  oldestUnpaidOrderId,
+  profitSummary,
+  type PayableOrder,
+} from "./money";
+
+// The hackathon branch had no test files, so these port the *expected
+// behaviour* of app/calculations.py and app/save.py into Vitest.
 
 describe("balance", () => {
   it("returns total minus advance", () => {
@@ -16,5 +26,145 @@ describe("balance", () => {
 
   it("can go negative when the advance is more than the total", () => {
     expect(balance(1000, 1200)).toBe(-200);
+  });
+});
+
+describe("orderValue", () => {
+  it("multiplies quantity by unit price", () => {
+    expect(orderValue(6, 1500)).toBe(9000);
+  });
+});
+
+describe("orderAmounts", () => {
+  it("derives the total from a unit price", () => {
+    const r = orderAmounts(6, 1500, null, 0);
+    expect(r.status).toBe("ok");
+    expect(r.total).toBe(9000);
+    expect(r.unitPrice).toBe(1500);
+    expect(r.balance).toBe(9000);
+  });
+
+  it("derives the unit price from a total", () => {
+    const r = orderAmounts(6, null, 9000, 0);
+    expect(r.status).toBe("ok");
+    expect(r.unitPrice).toBe(1500);
+    expect(r.total).toBe(9000);
+  });
+
+  it("subtracts the advance from the balance", () => {
+    const r = orderAmounts(6, null, 9000, 2000);
+    expect(r.advance).toBe(2000);
+    expect(r.balance).toBe(7000);
+  });
+
+  it("accepts a matching unit price and total within tolerance", () => {
+    const r = orderAmounts(6, 1500, 9000, 0);
+    expect(r.status).toBe("ok");
+    expect(r.conflict).toBeNull();
+    expect(r.total).toBe(9000);
+  });
+
+  it("flags a conflict when unit price and total disagree", () => {
+    const r = orderAmounts(6, 1500, 8000, 0);
+    expect(r.status).toBe("conflict");
+    expect(r.conflict).toEqual({
+      unitPrice: 1500,
+      fromUnitPrice: 9000,
+      fromTotal: 8000,
+    });
+  });
+
+  it("reports missing when neither price nor total is given", () => {
+    const r = orderAmounts(6, null, null, 0);
+    expect(r.status).toBe("missing");
+    expect(r.total).toBeNull();
+    expect(r.unitPrice).toBeNull();
+  });
+
+  it("treats a zero-quantity total as an unresolvable unit price", () => {
+    const r = orderAmounts(0, null, 9000, 0);
+    expect(r.unitPrice).toBeNull();
+  });
+});
+
+describe("oldestUnpaidOrderId", () => {
+  const make = (over: Partial<PayableOrder> & { id: number }): PayableOrder => ({
+    quantity: 1,
+    unitPrice: 1000,
+    status: "pending",
+    createdAt: over.id, // id doubles as the ordering clock in these tests
+    paid: 0,
+    ...over,
+  });
+
+  it("returns the oldest order that still owes money", () => {
+    const orders = [
+      make({ id: 3 }),
+      make({ id: 1, paid: 1000 }), // fully paid, skipped
+      make({ id: 2 }),
+    ];
+    expect(oldestUnpaidOrderId(orders)).toBe(2);
+  });
+
+  it("skips cancelled orders", () => {
+    const orders = [
+      make({ id: 1, status: "cancelled" }),
+      make({ id: 2 }),
+    ];
+    expect(oldestUnpaidOrderId(orders)).toBe(2);
+  });
+
+  it("returns null when every order is settled", () => {
+    const orders = [
+      make({ id: 1, paid: 1000 }),
+      make({ id: 2, quantity: 2, unitPrice: 500, paid: 1000 }),
+    ];
+    expect(oldestUnpaidOrderId(orders)).toBeNull();
+  });
+});
+
+describe("profitSummary", () => {
+  it("computes revenue, costs and profit over the rows", () => {
+    const summary = profitSummary({
+      orders: [
+        { id: 1, quantity: 6, unitPrice: 1500, status: "pending" }, // 9000
+        { id: 2, quantity: 2, unitPrice: 1000, status: "completed" }, // 2000
+        { id: 3, quantity: 1, unitPrice: 5000, status: "cancelled" }, // ignored
+      ],
+      payments: [
+        { orderId: 1, direction: "in", amount: 4000 },
+        { orderId: 2, direction: "in", amount: 5000 }, // capped at 2000
+        { orderId: null, direction: "out", amount: 999 }, // ignored
+      ],
+      purchases: [{ amount: 1000 }, { amount: 500 }],
+      expenses: [
+        { amount: 800, category: "labor" },
+        { amount: 300, category: "delivery" },
+        { amount: 100, category: "other" },
+      ],
+    });
+
+    expect(summary.revenue).toBe(11000);
+    expect(summary.collected).toBe(6000); // 4000 + capped 2000
+    expect(summary.pending).toBe(5000);
+    expect(summary.material).toBe(1500);
+    expect(summary.labor).toBe(800);
+    expect(summary.delivery).toBe(300);
+    expect(summary.other).toBe(100);
+    expect(summary.costs).toBe(2700);
+    expect(summary.profit).toBe(8300);
+    expect(summary.profitPct).toBe(75.5);
+  });
+
+  it("reports zero profit percentage with no revenue", () => {
+    const summary = profitSummary({
+      orders: [],
+      payments: [],
+      purchases: [{ amount: 500 }],
+      expenses: [],
+    });
+    expect(summary.revenue).toBe(0);
+    expect(summary.profit).toBe(-500);
+    expect(summary.profitPct).toBe(0);
   });
 });

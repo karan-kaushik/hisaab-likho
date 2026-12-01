@@ -1,0 +1,88 @@
+// Shared UI pieces the screens reuse. Build-only (no data access); the screens
+// pass in already-computed numbers.
+
+import { el } from "./dom";
+import { formatDate } from "./dates";
+import { rupees, quantity } from "./format";
+import type { OrderRow } from "./db";
+
+export type Tone = "in" | "out" | "pending" | "neutral";
+
+/** A screen heading with a card. */
+export function screen(title: string, children: (Node | null)[]): HTMLElement {
+  return el("section", { class: "screen" }, [
+    el("h2", { class: "screen-title", text: title }),
+    ...children,
+  ]);
+}
+
+/** A labelled card for a section of a screen. */
+export function card(children: (Node | null)[], className = ""): HTMLElement {
+  return el("div", { class: `card ${className}`.trim() }, children);
+}
+
+/** One Home summary card: a label and a toned value. */
+export function summaryCard(label: string, value: string, tone: Tone): HTMLElement {
+  return el("div", { class: "summary-card" }, [
+    el("span", { class: "summary-label", text: label }),
+    el("span", { class: `summary-value tone-${tone}`, text: value }),
+  ]);
+}
+
+/** A small customization chip (added / removed item). */
+export function chip(text: string, kind: "add" | "remove"): HTMLElement {
+  return el("span", { class: `chip chip-${kind}`, text: kind === "remove" ? `No ${text}` : text });
+}
+
+/** An empty-state line. */
+export function emptyState(message: string): HTMLElement {
+  return el("p", { class: "empty", text: message });
+}
+
+export interface OrderCardOptions {
+  // When set, a "Mark delivered" button is shown for undelivered orders.
+  onMarkDelivered?: (orderId: number) => void;
+}
+
+/**
+ * An order card: customer, product, quantity, delivery date, total and balance
+ * due. Used by the Orders and Pending screens.
+ */
+export function orderCard(row: OrderRow, options: OrderCardOptions = {}): HTMLElement {
+  const chips = row.chips.length
+    ? el("div", { class: "chips" }, row.chips.map((c) => chip(c.text, c.kind)))
+    : null;
+
+  const balanceLine = el("div", { class: "order-money" }, [
+    el("span", { class: "order-total", text: `Total ${rupees(row.total)}` }),
+    row.balance > 0
+      ? el("span", { class: "order-balance tone-pending", text: `Balance ${rupees(row.balance)}` })
+      : el("span", { class: "order-balance tone-in", text: "Paid" }),
+  ]);
+
+  let footer: HTMLElement | null = null;
+  if (row.delivered) {
+    footer = el("span", { class: "badge badge-done", text: "Delivered" });
+  } else if (options.onMarkDelivered) {
+    const button = el("button", { class: "mark-btn", type: "button", text: "Mark delivered" });
+    button.addEventListener("click", () => options.onMarkDelivered!(row.id));
+    footer = button;
+  }
+
+  return card(
+    [
+      el("div", { class: "order-head" }, [
+        el("span", { class: "order-customer", text: row.customer }),
+        el("span", { class: "order-date", text: formatDate(row.deliveryDate) }),
+      ]),
+      el("div", {
+        class: "order-sub",
+        text: `${row.product} · Qty ${quantity(row.quantity)}`,
+      }),
+      chips,
+      balanceLine,
+      footer,
+    ],
+    "order-card",
+  );
+}

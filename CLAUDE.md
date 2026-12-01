@@ -55,14 +55,45 @@ The loop today: **type or speak → basic parse → store locally → show the l
 ## Layout
 
 - `index.html` — the single page shell.
-- `src/main.ts` — builds the page, wires Save, renders the saved list, registers
-  the service worker.
-- `src/money.ts` — pure money functions (e.g. `balance`).
+- `src/main.ts` — boots the app: registers the service worker and runs the
+  hash router that swaps screens under the bottom nav.
+- `src/nav.ts` — the bottom navigation bar and the shared routing contract.
+- `src/money.ts` — pure money functions (`balance`, `orderAmounts`,
+  `orderValue`, `oldestUnpaidOrderId`, `profitSummary`).
 - `src/money.test.ts` — Vitest tests for the money functions.
 - `src/parse.ts` — the basic text parse (customer / quantity / amount).
-- `src/db.ts` — Dexie database and the save / load helpers.
+- `src/db.ts` — Dexie database (schema `SCHEMA_VERSION`, v1→v2 upgrade) and the
+  save / load / payment / mark-delivered helpers.
+- `src/queries.ts` — derived screen data (summaries, order list, pending groups,
+  balances) built on top of `db.ts` and `money.ts`.
+- `src/dates.ts` — IST date helpers (today, overdue / this-week grouping).
+- `src/format.ts`, `src/dom.ts`, `src/components.ts` — display + DOM helpers.
+- `src/prefs.ts` — the stored input-language preference.
+- `src/demo.ts` — dev-only sample data (off by default; see below).
+- `src/screens/*.ts` — one module per screen (see Screens).
 - `src/style.css` — theme colours and layout.
 - `public/manifest.webmanifest`, `public/sw.js`, `public/icon-*.png` — the PWA.
+
+## Screens
+
+- **Home** (`src/screens/home.ts`) — four summary cards (orders today, money in,
+  money out, pending), a recent-entries list, and the text box with the
+  keyboard-mic note; Save still uses the basic parse.
+- **Orders** (`src/screens/orders.ts`) — every order with All / To make /
+  Delivered filter chips; each card shows customer, product, quantity, delivery
+  date, total and balance due.
+- **Pending** (`src/screens/pending.ts`) — undelivered orders grouped Overdue /
+  Today / This week / Later, sorted by delivery date, each with Mark delivered.
+- **Payments** (`src/screens/payments.ts`) — total still owed plus one card per
+  customer with their balance.
+- **Settings** (`src/screens/settings.ts`) — default input language (English or
+  Hindi) saved in localStorage; it only sets the Home text box's `lang`.
+
+## Dev-only demo data
+
+`src/demo.ts` can seed sample rows for manual testing. It is **off by default**
+and never runs in a production build — it needs a dev build **and**
+`localStorage.setItem("hisaab.demo", "on")`, then a reload.
 
 ## Run
 
